@@ -133,11 +133,20 @@ class FloatApp:
         self.say("助手", f"{name}已打开。")
 
     def make_ppt(self, topic):
-        slides = [topic, "背景与问题", "市场与机会", "方案与选品", "数据与验证", "总结与下一步"]
+        if any(k in topic for k in ("旅游", "旅行", "攻略", "指南")):
+            slides = [topic, "行程概览", "必去景点", "美食推荐", "住宿与交通", "预算与小贴士"]
+        elif any(k in topic for k in ("选品", "电商", "汇报", "运营")):
+            slides = [topic, "背景与问题", "市场与机会", "方案与选品", "数据与验证", "总结与下一步"]
+        else:
+            slides = [topic, "背景介绍", "核心内容", "重点分析", "案例分享", "总结与展望"]
         # 优先用 COM 在 WPS/PowerPoint 里现场一页页建，你看着它做
+        try:
+            import win32com.client
+        except ImportError:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "pywin32", "-q"])
+            import win32com.client
         for prog in ("kwpp.Application", "PowerPoint.Application"):
             try:
-                import win32com.client
                 app = win32com.client.Dispatch(prog)
                 app.Visible = True
                 pres = app.Presentations.Add()
