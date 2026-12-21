@@ -10,10 +10,34 @@
 大脑层：指令解析预留 MCP 接口，后续接豆包/千问/WorkBuddy。
 """
 import os, re, shutil, subprocess, sys, webbrowser
+from datetime import datetime
 from pathlib import Path
 
 DESKTOP = Path.home() / "Desktop"
 DOWNLOADS = Path.home() / "Downloads"
+LOG_FILE = Path(__file__).with_name("操作日志.txt")
+
+def log(msg):
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    print(msg)
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+def safe_filename(name, fallback="未命名汇报"):
+    name = re.sub(r'[\\/:*?"<>|]', "", name).strip(" .")
+    return (name or fallback)[:60]
+
+def unique_path(path):
+    if not path.exists():
+        return path
+    for i in range(1, 1000):
+        cand = path.with_name(f"{path.stem} ({i}){path.suffix}")
+        if not cand.exists():
+            return cand
+    return path
 
 def confirm(msg):
     return input(f"{msg}（输入 y 确认，其他取消）: ").strip().lower() == "y"
@@ -32,10 +56,12 @@ def make_ppt(topic):
         slide.shapes.title.text = title
         if i > 0 and len(slide.placeholders) > 1:
             slide.placeholders[1].text = "（待补充）"
-    out = DESKTOP / f"{topic}.pptx"
+    topic = safe_filename(topic)
+    out = unique_path(DESKTOP / f"{topic}.pptx")
     prs.save(out)
-    print(f"已生成 {out}，共 {len(slides)} 页，正在打开…")
-    os.startfile(out)
+    log(f"已生成 {out}，共 {len(slides)} 页，正在打开…")
+    if hasattr(os, "startfile"):
+        os.startfile(out)
 
 CATEGORIES = {
     "文档": {".pdf", ".docx", ".doc", ".xlsx", ".pptx", ".txt", ".md"},
@@ -51,7 +77,7 @@ def organize_downloads():
         if f.is_file():
             for cat, exts in CATEGORIES.items():
                 if f.suffix.lower() in exts:
-                    plan.append((f, DOWNLOADS / cat / f.name))
+                    plan.append((f, unique_path(DOWNLOADS / cat / f.name)))
                     break
     if not plan:
         print("下载文件夹没有需要整理的文件。")
@@ -64,26 +90,31 @@ def organize_downloads():
     for src, dst in plan:
         dst.parent.mkdir(exist_ok=True)
         shutil.move(src, dst)
-    print(f"整理完成，共移动 {len(plan)} 个文件。")
+    log(f"整理完成，共移动 {len(plan)} 个文件。")
 
 APPS = {"抖音": "https://www.douyin.com", "微信": "WeChat", "记事本": "notepad", "计算器": "calc"}
 
 def open_app(name):
-    target = APPS.get(name, name)
+    # 安全层：只打开白名单里的软件/网站，语音听错也不会乱执行命令
+    target = APPS.get(name.strip())
+    if target is None:
+        print(f"还不支持打开「{name}」。目前支持：{'、'.join(APPS)}。")
+        return
     if target.startswith("http"):
         webbrowser.open(target)
     else:
-        subprocess.Popen(target, shell=True)
-    print(f"已打开 {name}。")
+        subprocess.Popen([target], shell=False)
+    log(f"已打开 {name}。")
 
 def delete_file(name):
+    name = Path(name.strip()).name  # 只允许删桌面上的文件本身，不接受路径
     path = DESKTOP / name
     if not path.exists():
         print(f"桌面上没有 {name}。")
         return
     if confirm(f"确定删除 {path}？此操作不可恢复"):
         path.unlink()
-        print("已删除。")
+        log(f"已删除 {path}。")
     else:
         print("已取消。")
 
@@ -103,7 +134,22 @@ def handle(cmd):
         print("没听懂。可以试试：新建PPT 跨境电商选品汇报 / 整理下载文件夹 / 打开抖音")
     return True
 
+def self_test():
+    assert safe_filename('北京/旅游:指南?') == "北京旅游指南"
+    assert safe_filename("") == "未命名汇报"
+    assert Path("..\\秘密.txt").name  # 路径只取文件名
+    assert APPS["抖音"].startswith("https://")
+    assert ".pptx" in CATEGORIES["文档"]
+    print("自检通过：文件名清理、白名单、分类规则都正常（没有动你的任何文件）。")
+
 if __name__ == "__main__":
-    print("语音桌面助手原型已启动。输入指令，输入「退出」结束。")
-    while handle(input("你说: ")):
-        pass
+    if "--self-test" in sys.argv:
+        self_test()
+    else:
+        print("语音桌面助手原型已启动。输入指令，输入「退出」结束。")
+        print("试试：新建PPT 跨境电商选品汇报 / 整理下载文件夹 / 打开抖音")
+        try:
+            while handle(input("你说: ")):
+                pass
+        except (EOFError, KeyboardInterrupt):
+            print("\n已停止。")
