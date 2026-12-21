@@ -62,41 +62,30 @@ class FloatApp:
             self.panel.destroy(); self.panel = None; self.expanded = False
             x, y = self.root.winfo_x(), self.root.winfo_y()
             self.canvas.place_forget(); self.canvas.pack()
-            self.root.geometry(f"84x84+{x+296}+{y+376}")
+            self.root.geometry(f"84x84+{x+336}+{y+66}")
             return
         self.expanded = True
         x, y = self.root.winfo_x(), self.root.winfo_y()
-        self.root.geometry(f"380x460+{max(0,x-300)}+{max(0,y-380)}")
-        self.canvas.place(x=296, y=376)
+        self.root.geometry(f"420x150+{max(0,x-340)}+{max(0,y-70)}")
+        self.canvas.place(x=336, y=66)
         p = tk.Frame(self.root, bg="#ffffff", highlightbackground="#e8e2d9", highlightthickness=1)
-        p.place(x=0, y=0, width=380, height=370)
+        p.place(x=0, y=0, width=420, height=64)
         self.panel = p
-        tk.Label(p, text="我在，说吧 👋", font=("Microsoft YaHei UI", 14, "bold"),
-                 fg="#22262e", bg="#ffffff").pack(anchor="w", padx=16, pady=(12, 4))
-        self.log = tk.Text(p, font=("Microsoft YaHei UI", 11), bg="#ffffff", fg="#333a45",
-                           relief="flat", wrap="word", height=12)
-        self.log.pack(fill="both", expand=True, padx=16)
-        self.log.configure(state="disabled")
-        bar = tk.Frame(p, bg="#ffffff"); bar.pack(fill="x", padx=16, pady=12)
-        self.entry = tk.Entry(bar, font=("Microsoft YaHei UI", 12), bg="#f2f0eb", fg="#22262e",
+        self.entry = tk.Entry(p, font=("Microsoft YaHei UI", 13), bg="#f7f5f1", fg="#22262e",
                               insertbackground="#333", relief="flat")
-        self.entry.pack(side="left", fill="x", expand=True, ipady=8)
+        self.entry.place(x=14, y=12, width=270, height=40)
         self.entry.bind("<Return>", lambda e: self.send())
-        tk.Button(bar, text="🎤", command=self.voice, font=("Segoe UI Emoji", 13),
-                  bg="#f0b429", fg="#fff", relief="flat", padx=10).pack(side="left", padx=(8, 0), ipady=4)
-        tk.Button(bar, text="发送", command=self.send, font=("Microsoft YaHei UI", 11),
-                  bg="#f0b429", fg="#fff", relief="flat", padx=12).pack(side="left", padx=(8, 0), ipady=6)
-        self.say("助手", "点 🎤 说话，或打字。试试：帮我做个选品汇报 PPT")
+        tk.Button(p, text="🎤", command=self.voice, font=("Segoe UI Emoji", 15),
+                  bg="#f0b429", fg="#fff", relief="flat").place(x=292, y=12, width=48, height=40)
+        tk.Button(p, text="➤", command=self.send, font=("Microsoft YaHei UI", 14),
+                  bg="#22262e", fg="#fff", relief="flat").place(x=348, y=12, width=56, height=40)
         self.entry.focus_set()
 
     def say(self, who, msg):
-        if not self.panel: return
-        self.log.configure(state="normal")
-        self.log.insert("end", f"{who}：{msg}\n"); self.log.see("end")
-        self.log.configure(state="disabled")
+        pass  # 不显示日志，过程直接发生在你的桌面上
 
     def step(self, msg):
-        self.say("▶", msg); time.sleep(0.6)
+        time.sleep(0.4)
 
     def voice(self):
         self.entry.focus_set()
@@ -144,29 +133,47 @@ class FloatApp:
         self.say("助手", f"{name}已打开。")
 
     def make_ppt(self, topic):
+        slides = [topic, "背景与问题", "市场与机会", "方案与选品", "数据与验证", "总结与下一步"]
+        # 优先用 COM 在 WPS/PowerPoint 里现场一页页建，你看着它做
+        for prog in ("kwpp.Application", "PowerPoint.Application"):
+            try:
+                import win32com.client
+                app = win32com.client.Dispatch(prog)
+                app.Visible = True
+                pres = app.Presentations.Add()
+                for i, title in enumerate(slides):
+                    slide = pres.Slides.Add(i + 1, 1 if i == 0 else 2)
+                    slide.Shapes.Title.TextFrame.TextRange.Text = title
+                    if i > 0:
+                        try: slide.Shapes.Placeholders(2).TextFrame.TextRange.Text = "（待补充）"
+                        except Exception: pass
+                    time.sleep(0.9)
+                safe = re.sub(r'[\\/:*?"<>|]', "", topic).strip() or "未命名汇报"
+                out, n = DESKTOP / f"{safe}.pptx", 1
+                while out.exists(): out = DESKTOP / f"{safe} ({n}).pptx"; n += 1
+                pres.SaveAs(str(out))
+                return
+            except Exception:
+                continue
+        # COM 不可用时退回生成文件再打开
         wps = find_wps()
-        self.step("先打开 WPS…" if wps else "没找到 WPS…")
         if wps: subprocess.Popen([wps]); time.sleep(2)
         try:
             from pptx import Presentation
         except ImportError:
-            self.step("安装 PPT 组件…")
             subprocess.check_call([sys.executable, "-m", "pip", "install", "python-pptx", "-q"])
             from pptx import Presentation
         prs = Presentation()
-        slides = [topic, "背景与问题", "市场与机会", "方案与选品", "数据与验证", "总结与下一步"]
         for i, title in enumerate(slides):
             slide = prs.slides.add_slide(prs.slide_layouts[0] if i == 0 else prs.slide_layouts[1])
             slide.shapes.title.text = title
             if i > 0 and len(slide.placeholders) > 1: slide.placeholders[1].text = "（待补充）"
-            self.step(f"第{i+1}页：{title}")
         safe = re.sub(r'[\\/:*?"<>|]', "", topic).strip() or "未命名汇报"
         out, n = DESKTOP / f"{safe}.pptx", 1
         while out.exists(): out = DESKTOP / f"{safe} ({n}).pptx"; n += 1
-        prs.save(out); self.step(f"保存到桌面：{out.name}")
+        prs.save(out)
         if wps: subprocess.Popen([wps, str(out)])
         elif hasattr(os, "startfile"): os.startfile(out)
-        self.say("助手", f"PPT 做好了，{len(slides)}页，已在 WPS 打开。")
 
 if __name__ == "__main__":
     root = tk.Tk(); FloatApp(root); root.mainloop()
