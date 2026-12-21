@@ -60,7 +60,9 @@ class FloatApp:
     def toggle(self):
         if self.expanded:
             self.panel.destroy(); self.panel = None; self.expanded = False
-            self.root.geometry("84x84")
+            x, y = self.root.winfo_x(), self.root.winfo_y()
+            self.canvas.place_forget(); self.canvas.pack()
+            self.root.geometry(f"84x84+{x+296}+{y+376}")
             return
         self.expanded = True
         x, y = self.root.winfo_x(), self.root.winfo_y()
