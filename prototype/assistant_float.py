@@ -33,8 +33,12 @@ class FloatApp:
         root.geometry(f"84x84+{w-120}+{h-180}")
         self.canvas = tk.Canvas(root, width=84, height=84, bg="#010203", highlightthickness=0)
         self.canvas.pack()
-        self.orb = self.canvas.create_oval(8, 8, 76, 76, fill="#3b82f6", outline="#93c5fd", width=2)
-        self.canvas.create_text(42, 42, text="🎤", font=("Segoe UI Emoji", 24))
+        try:
+            self.mascot = tk.PhotoImage(file=str(Path(__file__).with_name("mascot.png"))).subsample(3, 3)
+            self.canvas.create_image(42, 42, image=self.mascot)
+        except Exception:
+            self.canvas.create_oval(8, 8, 76, 76, fill="#f3e5d3", outline="#e8d5bd", width=2)
+            self.canvas.create_text(42, 42, text="🎤", font=("Segoe UI Emoji", 24))
         self.canvas.bind("<ButtonPress-1>", self.press)
         self.canvas.bind("<B1-Motion>", self.drag)
         self.canvas.bind("<ButtonRelease-1>", self.release)
@@ -62,24 +66,24 @@ class FloatApp:
         x, y = self.root.winfo_x(), self.root.winfo_y()
         self.root.geometry(f"380x460+{max(0,x-300)}+{max(0,y-380)}")
         self.canvas.place(x=296, y=376)
-        p = tk.Frame(self.root, bg="#141922", highlightbackground="#2a3242", highlightthickness=1)
+        p = tk.Frame(self.root, bg="#ffffff", highlightbackground="#e8e2d9", highlightthickness=1)
         p.place(x=0, y=0, width=380, height=370)
         self.panel = p
-        tk.Label(p, text="我在，说吧", font=("Microsoft YaHei UI", 14, "bold"),
-                 fg="#fff", bg="#141922").pack(anchor="w", padx=16, pady=(12, 4))
-        self.log = tk.Text(p, font=("Microsoft YaHei UI", 11), bg="#141922", fg="#dbe3ee",
+        tk.Label(p, text="我在，说吧 👋", font=("Microsoft YaHei UI", 14, "bold"),
+                 fg="#22262e", bg="#ffffff").pack(anchor="w", padx=16, pady=(12, 4))
+        self.log = tk.Text(p, font=("Microsoft YaHei UI", 11), bg="#ffffff", fg="#333a45",
                            relief="flat", wrap="word", height=12)
         self.log.pack(fill="both", expand=True, padx=16)
         self.log.configure(state="disabled")
-        bar = tk.Frame(p, bg="#141922"); bar.pack(fill="x", padx=16, pady=12)
-        self.entry = tk.Entry(bar, font=("Microsoft YaHei UI", 12), bg="#1e2532", fg="#fff",
-                              insertbackground="#fff", relief="flat")
+        bar = tk.Frame(p, bg="#ffffff"); bar.pack(fill="x", padx=16, pady=12)
+        self.entry = tk.Entry(bar, font=("Microsoft YaHei UI", 12), bg="#f2f0eb", fg="#22262e",
+                              insertbackground="#333", relief="flat")
         self.entry.pack(side="left", fill="x", expand=True, ipady=8)
         self.entry.bind("<Return>", lambda e: self.send())
         tk.Button(bar, text="🎤", command=self.voice, font=("Segoe UI Emoji", 13),
-                  bg="#3b82f6", fg="#fff", relief="flat", padx=10).pack(side="left", padx=(8, 0), ipady=4)
+                  bg="#f0b429", fg="#fff", relief="flat", padx=10).pack(side="left", padx=(8, 0), ipady=4)
         tk.Button(bar, text="发送", command=self.send, font=("Microsoft YaHei UI", 11),
-                  bg="#3b82f6", fg="#fff", relief="flat", padx=12).pack(side="left", padx=(8, 0), ipady=6)
+                  bg="#f0b429", fg="#fff", relief="flat", padx=12).pack(side="left", padx=(8, 0), ipady=6)
         self.say("助手", "点 🎤 说话，或打字。试试：帮我做个选品汇报 PPT")
         self.entry.focus_set()
 
