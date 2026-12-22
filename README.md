@@ -31,6 +31,7 @@ OpenAI 的 Skydive 让 ChatGPT 能实时看屏幕、听语音、操控整个 Mac
 
 - [作品构想](docs/构想.md)
 - [参赛要求与材料清单](docs/参赛要求.md)
+- [开源参考](docs/开源参考.md)
 
 ## 安全设计
 
