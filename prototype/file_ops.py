@@ -127,7 +127,8 @@ def ensure_dir(path):
     return Path(path)
 
 
-DEFAULT_LOG = Path(__file__).with_name("操作日志.txt")
+DEFAULT_LOG = (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VoiceDesktopAssistant" / "操作日志.txt"
+               if getattr(sys, "frozen", False) else Path(__file__).with_name("操作日志.txt"))
 
 
 def append_brain_log(message, path=None):
@@ -137,6 +138,7 @@ def append_brain_log(message, path=None):
     message = re.sub(r"(?i)(?:sk-|bearer\s+)[A-Za-z0-9._-]+", "[已隐藏]", str(message))
     message = message.replace("\r", " ").replace("\n", " ")
     try:
+        log_path.parent.mkdir(exist_ok=True, parents=True)
         with log_path.open("a", encoding="utf-8", errors="replace") as f:
             f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
     except Exception:

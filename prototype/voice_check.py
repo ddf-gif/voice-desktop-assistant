@@ -56,8 +56,9 @@ class Probe(FloatApp):
 
 
 class CheckWindow:
-    def __init__(self, root, selected=None):
+    def __init__(self, root, selected=None, key_provider=None):
         self.root = root
+        self.key_provider = key_provider
         self.probe = None
         root.title("语音自测 · 只识别，不执行")
         root.attributes("-topmost", True)
@@ -112,6 +113,8 @@ class CheckWindow:
             return
         self.events = queue.Queue()
         self.probe = Probe(self.devices[self.combo.current()], self.events)
+        if self.key_provider:
+            self.probe.qwen_key = self.key_provider
         self.btn.configure(text="停止测试")
         self.combo.configure(state="disabled")
         self.result.configure(text="等待语音…")

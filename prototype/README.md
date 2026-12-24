@@ -20,6 +20,7 @@
 - `action_policy.py` 负责视觉操作的参数检查、风险提示和逐次确认文案。
 - `file_ops.py` 负责桌面路径、回收站、下载整理、日志、文件版本校验与备份。
 - `office.py` 提供 Office 和 WPS 的 COM 兼容方法与空白文档模板。
+- `deck_design.py` 管理演示提纲、主题颜色和版式，通过 Office COM 和 python-pptx 两种方式生成可编辑文字。
 - `model_client.py` 管理千问模型列表、响应上限、超时和重试。
 - `image_search.py` 解析 Bing、Wikimedia 搜图结果并限制下载大小。
 - `speech.py` 负责语音分句、WebSocket 帧和 WinMM 录音。
@@ -35,3 +36,16 @@
 ## 手工联调范围
 
 在测试账号和样例文稿中验证真实麦克风、千问账户模型可用性、不同缩放比例下的点击位置、Office 和 WPS 的 COM 接口、系统回收站和快捷键冲突。可以用测试消息检查确认弹窗，在发送前选择取消。
+
+## 构建 Windows 单文件程序
+
+在项目根目录用带 Tk 的 64 位 Python 3.12 创建独立构建环境。依赖安装步骤需要联网。
+
+```powershell
+python -m venv .build-env
+.\.build-env\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.build-env\Scripts\python.exe check.py
+.\.build-env\Scripts\python.exe build_windows.py
+```
+
+脚本使用 PyInstaller 构建 `dist/VoiceDesktopAssistant.exe` 并运行 `--diagnose`。诊断会在临时目录验证 Tk 图片、COM 模块、PPT 模板和文件回读，无需密钥，不开启麦克风。构建环境请勿包含个人配置。重新构建前请先退出正在使用的同路径 EXE。

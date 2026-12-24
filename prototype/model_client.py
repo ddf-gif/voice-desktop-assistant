@@ -27,7 +27,10 @@ def parse_slide_bodies(content, titles):
                     line = re.sub(r"^[•●·*-]\s*", "", line.strip()).strip()
                     if line and not re.search(r"[\x00-\x08\x0e-\x1f\ud800-\udfff]", line):
                         lines.append(line)
-        if lines:
+        if title == "行程概览":
+            lines = [re.sub(r"^末日(?=[^游记]|$)", "最后一天", s) for s in lines]
+        # 超长页交给备用模型重试，避免字号过小或正文跑到页脚。
+        if lines and len(lines) <= 4 and all(len(s) <= 28 for s in lines):
             result[title] = "\n".join(lines)
     return result
 

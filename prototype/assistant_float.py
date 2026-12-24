@@ -46,6 +46,7 @@ from .image_search import (
     _http_get, search_images,
 )
 from .tasks import TaskRunner, Status, PptPartialError
+from .deck_design import design, OfficePage, FilePage, picture_rect, slide_titles
 from .file_ops import (
     backup_document, commit_document, file_version,
     known_folder_path, DESKTOP, DOWNLOADS, sanitize_filename,
@@ -89,7 +90,31 @@ def content_for(topic, title):
      "住宿与交通": f"住{city}市中心或地铁沿线\n公共交通覆盖主要景点\n提前查机场/高铁站到市区路线",
      "预算与小贴士": "三天预算按住宿档次估算\n热门景点提前网上预约\n避开节假日，人少体验好",
     }
-    if title in travel: return travel[title]
+    if title in travel:
+        duration = re.search(r"([一二两三四五六七八九十\d]+)[天日]", topic)
+        if duration and duration[1] not in ("3", "三"):
+            travel["行程概览"] = (f"抵达{city}，先熟悉住宿周边\n"
+                              "按街区安排景点，减少往返\n预留前往车站或机场的时间")
+            travel["预算与小贴士"] = "按天数估算住宿和餐饮支出\n确认景点的预约和开放时间\n为天气变化预留备选行程"
+        return travel[title]
+    outline = {
+        "工作目标": "明确本期工作的重点\n列出交付内容和完成标准\n确认资源与时间安排",
+        "主要进展": "按里程碑回顾已完成工作\n说明正在推进的事项\n标记延期和依赖关系",
+        "成果与验证": "对照目标展示实际结果\n标明统计口径和数据来源\n分析偏差及可能原因",
+        "问题与风险": "列出现有阻碍与影响范围\n按紧急程度安排处理顺序\n明确需要协调的资源",
+        "使用场景": "确认使用对象和预期结果\n区分适用与不适用的情形\n选择一个具体任务做演示",
+        "准备工作": "核对所需材料和工具\n确认环境、权限和版本要求\n备份需要保留的原始资料",
+        "操作步骤": "从最小示例开始\n逐步演示关键操作\n说明每一步应看到的结果",
+        "常见问题": "列出典型错误现象\n按顺序定位可能原因\n给出修复和恢复方法",
+        "检查清单": "核对输出是否完整\n检查关键步骤有无遗漏\n记录问题和复现条件",
+        "背景介绍": "介绍主题的由来与使用场景\n列出需要解决的实际问题\n说明讨论范围与目标",
+        "核心内容": "解释关键概念与适用条件\n拆分主要步骤与所需资源\n说明预期产出和评价标准",
+        "重点分析": "比较可选方案的成本与收益\n列出影响结果的关键因素\n给出风险和应对方法",
+        "案例分享": "交代案例背景和最初目标\n还原关键决策与执行过程\n用前后对比说明结果",
+        "总结与展望": "回顾主要结论及适用范围\n标出尚待验证的假设\n明确下一步行动与验收方式",
+    }
+    if title in outline:
+        return outline[title]
     return CONTENT.get(title, f"围绕「{topic}」展开：{title}的关键要点与例子。")
 
 APPS = {"抖音": "https://www.douyin.com", "微信": "WeChat", "记事本": "notepad",
@@ -102,6 +127,8 @@ _PIP_LOCK = threading.Lock()
 def ensure_package(packages, say=None, stop_event=None, timeout=180, popen=None):
     """统一 pip 安装：先提示、只装二进制轮子、超时/喊停可中断、失败抛中文错误
     （含输出尾巴）、失败负缓存本进程不重试、成功刷新 import 缓存。"""
+    if popen is None and getattr(sys, "frozen", False):
+        raise RuntimeError("便携版组件缺失，请重新下载完整版本。")
     if popen is None and os.environ.get("VOICE_ASSISTANT_AUTO_INSTALL") != "1":
         raise RuntimeError("缺少运行组件。请在项目目录运行「安装依赖.bat」后重启助手。")
     if isinstance(packages, str):
@@ -149,6 +176,8 @@ def ensure_package(packages, say=None, stop_event=None, timeout=180, popen=None)
 def _fix_win32_paths():
     """pywin32 路径修复：site-packages 与用户 site-packages 下的 win32 子目录
     都加进 sys.path/DLL 目录，import win32com/pythoncom 前先做。"""
+    if getattr(sys, "frozen", False):
+        return
     import site
     bases = []
     try: bases += site.getsitepackages()
@@ -615,6 +644,8 @@ class FloatApp(TaskRunner):
         self._listening = False
         self._listen_stop = threading.Event()
         self._input_device = None
+        self._review_voice = True
+        self._entry_draft = ""
         requested_mic = os.environ.get("VOICE_ASSISTANT_MIC", "").strip().casefold()
         if requested_mic and not local_mode():
             self._input_device = next((i for i, name in input_devices()
@@ -657,12 +688,31 @@ class FloatApp(TaskRunner):
                                         command=lambda i=device_id, n=name: self._choose_mic(i, n))
             menu.add_cascade(label="麦克风", menu=sources)
             menu.add_command(label="语音自测（不执行指令）", command=self._test_voice)
+            menu.add_command(label="选择千问密钥文件（本次运行）", command=self._choose_key)
         menu.add_command(label="退出助手", command=self.shutdown)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
             menu.destroy()
+
+    def _choose_key(self):
+        from tkinter import filedialog
+        filename = filedialog.askopenfilename(parent=self.root, title="选择保存千问 API Key 的文本文件",
+                                               filetypes=[("文本文件", "*.txt")])
+        if not filename:
+            return
+        try:
+            with open(filename, "rb") as source:
+                key = extract_key(decode_key_bytes(source.read(8192)))
+            if not re.fullmatch(r"sk-[A-Za-z0-9_.-]+", key):
+                raise ValueError
+        except (OSError, ValueError):
+            self.say("助手", "密钥文件无法读取或格式不对。")
+            return
+        self.stop_listening()
+        self._session_key = key
+        self.say("助手", "本次运行使用所选千问密钥，退出后清除。")
 
     def _choose_mic(self, device_id, name):
         self.stop_listening()
@@ -680,7 +730,7 @@ class FloatApp(TaskRunner):
             current.lift()
             return
         self._test_window = tk.Toplevel(self.root)
-        self._voice_check = CheckWindow(self._test_window, self._input_device)
+        self._voice_check = CheckWindow(self._test_window, self._input_device, self.qwen_key)
 
     def _stop_voice_check(self):
         check = getattr(self, "_voice_check", None)
@@ -798,6 +848,8 @@ class FloatApp(TaskRunner):
             self.stop_listening(); self.stop(); return
         if self.expanded:
             self.stop_listening()  # 收起面板停聆听，不在看不见时继续听
+            self._entry_draft = self.entry.get()
+            self._voice_controls.destroy()
             self.panel.destroy(); self.panel = None; self.entry = None
             self._status_label = None
             self._status = ""; self.expanded = False
@@ -817,20 +869,61 @@ class FloatApp(TaskRunner):
         p.place(x=0, y=0, width=PANEL_W, height=104)
         self.panel = p
         # 独立状态标签：状态/识别文字只进这里，输入框草稿永远不被吞
-        self._status_label = tk.Label(p, text=self._status_text or "说一句，或打字下指令",
-                                      font=("Microsoft YaHei UI", 11), bg="#ffffff",
-                                      fg="#8a8378", anchor="w", justify="left",
+        self._status_label = tk.Label(p, text=self._status_text or "点说话开始录音，或直接输入指令",
+                                      font=("Microsoft YaHei UI", -14), bg="#ffffff",
+                                      fg="#485951", anchor="w", justify="left",
                                       wraplength=PANEL_W - 28)
         self._status_label.place(x=14, y=6, width=PANEL_W - 28, height=38)
-        self.entry = tk.Entry(p, font=("Microsoft YaHei UI", 13), bg="#f7f5f1", fg="#22262e",
+        self.entry = tk.Entry(p, font=("Microsoft YaHei UI", -16), bg="#f7f5f1", fg="#22262e",
                               insertbackground="#333", relief="flat")
         self.entry.place(x=14, y=52, width=270, height=40)
+        self.entry.insert(0, self._entry_draft)
         self.entry.bind("<Return>", lambda e: self.send())
-        tk.Button(p, text="🎤", command=self.voice, font=("Segoe UI Emoji", 15),
-                  bg="#f0b429", fg="#fff", relief="flat").place(x=292, y=52, width=48, height=40)
-        tk.Button(p, text="➤", command=self.send, font=("Microsoft YaHei UI", 14),
+        self._voice_button = tk.Button(p, text="说话", command=self.voice,
+                    font=("Microsoft YaHei UI", -14, "bold"), bg="#116459", fg="#fff", relief="flat")
+        self._voice_button.place(x=292, y=52, width=48, height=40)
+        tk.Button(p, text="执行", command=self.send, font=("Microsoft YaHei UI", -14, "bold"),
                   bg="#22262e", fg="#fff", relief="flat").place(x=348, y=52, width=56, height=40)
+        self._voice_controls = controls = tk.Frame(self.root, bg="#f2f6f5")
+        controls.place(x=0, y=104, width=330, height=44)
+        self._mode_button = tk.Button(controls, command=self._change_voice_mode, relief="flat",
+                bg="#dcece7", fg="#174f47", font=("Microsoft YaHei UI", -13, "bold"))
+        self._mode_button.place(x=10, y=6, width=104, height=32)
+        self._voice_state = tk.Label(controls, bg="#f2f6f5", fg="#354741",
+                                     font=("Microsoft YaHei UI", -13))
+        self._voice_state.place(x=117, y=6, width=110, height=32)
+        self._meter = tk.Canvas(controls, width=87, height=24, bg="#f2f6f5", highlightthickness=0)
+        self._meter.place(x=229, y=10)
+        self._sync_voice()
         self.entry.focus_set()
+
+    def _change_voice_mode(self):
+        if local_mode():
+            return
+        self.stop_listening()
+        self._review_voice = not self._review_voice
+        self._mic_allowed = False
+        self._sync_voice()
+        self.say("助手", "说完一句后先核对，点执行或按回车提交。" if self._review_voice
+                 else "连续执行模式。开启后每句话会自动提交。")
+
+    def _sync_voice(self, state=None, level=0):
+        if not getattr(self, "expanded", False) or not hasattr(self, "_voice_button"):
+            return
+        active = self._listening
+        offline = local_mode()
+        self._mode_button.configure(text="本地模式" if offline else
+                                    "先核对  ⇄" if self._review_voice else "连续执行  ⇄",
+                                    state="disabled" if offline else "normal")
+        self._voice_button.configure(text="停止" if active else "说话",
+                                     state="disabled" if offline else "normal",
+                                     bg="#bb4737" if active else "#116459")
+        self._voice_state.configure(text=(state or "连接中") if active else "麦克风已关")
+        self._meter.delete("all")
+        for i in range(12):
+            h = 4 + i * .65
+            color = "#13866d" if active and i < level else "#c5d5cf"
+            self._meter.create_rectangle(7*i, 12-h, 7*i+4, 12+h, outline="", fill=color)
 
     def _clear_status(self):
         # 状态在独立标签里，清状态绝不碰输入框草稿
@@ -1310,10 +1403,12 @@ class FloatApp(TaskRunner):
             self._listening = False
             self._listen_stop.set()
             self._listen_session += 1  # 使本轮所有旧线程 token 失效
-            return True
+        if hasattr(self, "_voice_button"):
+            self._post_ui(self._sync_voice)
+        return True
 
     def voice(self):
-        """点语音按钮：开始/停止实时聆听。说完一句自动执行，继续听下一句。"""
+        """开始或停止当前模式的语音输入。"""
         self._ensure_concurrency()
         if self._listening:
             self.stop_listening(); return
@@ -1328,13 +1423,23 @@ class FloatApp(TaskRunner):
         if getattr(self, "_closing", False):
             return
         if not getattr(self, "_mic_allowed", False):
+            behavior = ("说完一句会自动停听，核对后手动执行。" if getattr(self, "_review_voice", False)
+                        else "每句话结束后会自动执行并继续聆听。")
             if not self._ui_call(lambda: messagebox.askyesno(
-                    "启用实时语音", "录音会发给千问识别。每句话结束后会自动执行，"
+                    "启用实时语音", "录音会发给千问识别。" + behavior +
                     "再次点击麦克风可停止聆听。是否启用？", default="no")):
                 return
             self._mic_allowed = True
+        if not self.qwen_key():
+            self.say("助手", "请右键悬浮球选择千问密钥文件，再点说话。")
+            if self._ui_call(lambda: messagebox.askyesno(
+                    "未配置千问密钥", "可右键悬浮球选择千问密钥文件。现在改用 Windows 听写吗？"
+                    "听写内容会进入当前输入框，需要手动执行。", default="no")):
+                self._voice_winh()
+            return
         self._clear_status()  # 不清输入框：用户草稿保留，识别文字进状态标签
         session, stop_event = self._begin_listen_session()
+        self._sync_voice()
         self.say("助手", "正在连接语音服务，请稍候…")
         threading.Thread(target=self._listen_loop, args=(session, stop_event),
                          daemon=True).start()
@@ -1372,7 +1477,24 @@ class FloatApp(TaskRunner):
         if now - self._interim_at < 0.15:
             return
         self._interim_at = now
-        self._post_ui(lambda: self._set_status_text(text), kind="status")
+        token = self._listen_session
+        self._post_ui(lambda: self._is_current_listen(token) and self._set_status_text(text), kind="status")
+
+    def _review_sentence(self, text, token):
+        if not self._is_current_listen(token) or not self.expanded or self.entry is None:
+            return
+        if self.entry.get().strip():
+            from tkinter import simpledialog
+            edited = simpledialog.askstring("核对语音指令", "确定后执行，原有草稿会保留。",
+                                            parent=self.root, initialvalue=text)
+            if edited and edited.strip() and self._is_current_listen(token):
+                self._send_text(edited.strip())
+            return
+        self.entry.insert(0, text)
+        self.entry.focus_set()
+        self.entry.icursor("end")
+        self.entry.xview_moveto(1)
+        self.say("助手", "已停听。请核对文字，点执行或按回车。")
 
     def _on_sentence(self, assembler, text, sentence_end, session=None):
         if self._tts_speaking():
@@ -1387,6 +1509,14 @@ class FloatApp(TaskRunner):
         if display:
             self._show_interim(display)
         if not final:
+            return
+        if getattr(self, "_review_voice", False) and session is not None:
+            if self._end_listen_session(session):
+                if parse_interrupt(final) == ("stop", None):
+                    self.stop()
+                    self.say("助手", "已停止任务和聆听。")
+                else:
+                    self._post_ui(lambda: self._review_sentence(final, session + 1))
             return
         # 提交前在锁内复查 token+listening，与 stop_listening 原子互斥，
         # 迟到句绝不在用户停听后执行
@@ -1600,14 +1730,31 @@ class FloatApp(TaskRunner):
         def _stopped():
             return stop_event.is_set() or (conn_stop is not None and conn_stop.is_set())
         ready = False
+        first_frame = None
+        last_sound = None
+        review = getattr(self, "_review_voice", False)
+        token = self._listen_session
         def submit(data, ts):
-            nonlocal ready
+            nonlocal ready, first_frame, last_sound
             if not data or _stopped() or self._frame_muted(ts):
                 return
             ws.send(data, 0x2)
             if not ready:
-                self.say("助手", "● 聆听中…说完自动执行")
+                first_frame = last_sound = time.monotonic()
+                self.say("助手", "请说话，说完后核对文字。" if review else "● 聆听中…说完自动执行")
                 ready = True
+            if hasattr(self, "_voice_button") and not _stopped():
+                peak = max(map(abs, memoryview(data).cast("h")), default=0)
+                now = time.monotonic()
+                if peak >= 500:
+                    last_sound = now
+                if review and now - first_frame >= 20:
+                    if self._end_listen_session(token):
+                        self.say("助手", "20 秒内未收到完整句子。可右键悬浮球检查麦克风。")
+                    return
+                state = "声音较小" if now - last_sound > 4 else "正在聆听"
+                level = min(12, (peak/14000)**.5*12) if peak > 70 else 0
+                self._post_ui(lambda: self._is_current_listen(token) and self._sync_voice(state, level))
             if hasattr(self, "_on_audio_frame"):
                 self._on_audio_frame(data)
         last_frame = time.monotonic()
@@ -1649,6 +1796,9 @@ class FloatApp(TaskRunner):
         if not cmd: return
         self._status = ""
         self.entry.delete(0, "end")
+        self._send_text(cmd)
+
+    def _send_text(self, cmd):
         if interrupt := parse_interrupt(cmd):
             self.stop()
             if interrupt[0] == "stop":
@@ -2093,11 +2243,16 @@ class FloatApp(TaskRunner):
     def qwen_key(self):
         if local_mode():
             return ""
+        if getattr(self, "_session_key", ""):
+            return self._session_key
         k = os.environ.get("DASHSCOPE_API_KEY", "").strip()
         if not k:
-            f = pathlib.Path(__file__).with_name("key.txt")
-            if f.exists():
+            directory = pathlib.Path(sys.executable).parent if getattr(sys, "frozen", False) else pathlib.Path(__file__).parent
+            f = directory / "key.txt"
+            try:
                 k = decode_key_bytes(f.read_bytes())
+            except OSError:
+                return ""
         return extract_key(k)
 
     def brain_loop(self, task, max_steps=25):
@@ -2113,7 +2268,7 @@ class FloatApp(TaskRunner):
             self.say("助手", "还没配置千问 Key，看我发你的步骤。")
             self.show_info("配置千问视觉大脑",
                 "1. 打开阿里云百炼控制台，开通并创建 API Key\n"
-                "2. 在 prototype 文件夹新建 key.txt，把 Key 粘进去保存\n"
+                "2. 在 EXE 旁（源码版在 prototype 内）新建 key.txt，粘贴 Key 并保存\n"
                 "3. 重新运行助手再下指令\nKey 只存在你自己电脑，不要发到聊天里。")
             return
         if self._stop.is_set():
@@ -2822,7 +2977,9 @@ class FloatApp(TaskRunner):
                 break
             prompt = (f"为PPT《{topic}》写正文。页标题为{json.dumps(missing, ensure_ascii=False)}。"
                       "只输出一个 JSON 对象，键与上述页标题逐字相同，值为字符串数组。"
-                      "每页3条具体、贴合主题的要点，每条不超过20个汉字。"
+                      "每页3条具体、贴合主题的要点，每条不超过20个汉字。句子自然通顺，避免堆砌名词。"
+                      "旅行行程按用户指定天数分配，用第几天标注。预算页说明费用构成。"
+                      "未提供可靠数据时不虚构精确价格、销量或百分比。"
                       "不要添加项目符号、换行、Markdown 或其他字段。")
             try:
                 resp = qwen_chat(key, {"model": model, "enable_thinking": False,
@@ -2927,12 +3084,7 @@ class FloatApp(TaskRunner):
 
     def _make_ppt_impl(self, topic, prefer_wps=False):
         self._ensure_concurrency()
-        if any(k in topic for k in ("旅游", "旅行", "攻略", "指南")):
-            slides = [topic, "行程概览", "必去景点", "美食推荐", "住宿与交通", "预算与小贴士"]
-        elif any(k in topic for k in ("选品", "电商", "汇报", "运营")):
-            slides = [topic, "背景与问题", "市场与机会", "方案与选品", "数据与验证", "总结与下一步"]
-        else:
-            slides = [topic, "背景介绍", "核心内容", "重点分析", "案例分享", "总结与展望"]
+        slides = slide_titles(topic)
         self.say("助手", f"正在写《{topic}》内容并找图…")
         # 内容生成与各页搜图并行跑，总时长取两者较长的一个，不再串行相加
         from concurrent.futures import ThreadPoolExecutor
@@ -2976,6 +3128,11 @@ class FloatApp(TaskRunner):
                         pres = com_new_presentation(app)
                         # WPS 新建可能自带 1 页空白：第一页复用它，不多出一页空白
                         existing = wait_for_slides(pres, self._stop, lambda msg: self.say("助手", msg))
+                        try:
+                            pres.PageSetup.SlideWidth = 960
+                            pres.PageSetup.SlideHeight = 540
+                        except Exception:
+                            pass
                         expected = []
                         for i, title in enumerate(slides):
                             if self._stop.is_set():
@@ -2991,12 +3148,19 @@ class FloatApp(TaskRunner):
                             if not (title_ok and body_ok):
                                 raise RuntimeError(f"第 {i + 1} 页标题或正文没有写入对应占位符")
                             expected.append((title, body))
+                            styled = False
+                            try:
+                                pw, ph = pres.PageSetup.SlideWidth, pres.PageSetup.SlideHeight
+                                design(OfficePage(slide, pw, ph, i == 0), slides, i, body, i in images)
+                                styled = True
+                            except Exception as exc:
+                                append_brain_log(f"第 {i+1} 页主题排版未完成：{exc}")
                             if i in images:
                                 self.say("助手", f"正在放图：第{i+1}页…")
                                 try:
                                     pw, ph = pres.PageSetup.SlideWidth, pres.PageSetup.SlideHeight
-                                    box = picture_box(pw, ph, is_cover=(i == 0))
-                                    if i > 0:  # 正文缩到左半边，不被图片遮住
+                                    box = picture_rect(pw, ph, i == 0) if styled else picture_box(pw, ph, i == 0)
+                                    if i > 0 and not styled:
                                         try: com_item(slide.Shapes.Placeholders, 2).Width = pw * 0.48
                                         except Exception: pass
                                     pic = com_add_picture(slide, images[i][0], box)
@@ -3069,6 +3233,8 @@ class FloatApp(TaskRunner):
             self.ensure_package(["python-pptx"])
             from pptx import Presentation
         prs = Presentation()
+        from pptx.util import Pt
+        prs.slide_width, prs.slide_height = Pt(960), Pt(540)
         expected = []
         for i, title in enumerate(slides):
             if self._stop.is_set():
@@ -3080,12 +3246,11 @@ class FloatApp(TaskRunner):
             expected.append((title, body))
             if body is not None:
                 slide.placeholders[1].text = body
+            design(FilePage(slide, i == 0), slides, i, body, i in images)
             if i in images:
                 self.say("助手", f"正在放图：第{i+1}页…")
                 try:
-                    box = picture_box(prs.slide_width, prs.slide_height, is_cover=(i == 0))
-                    if i > 0 and len(slide.placeholders) > 1:
-                        slide.placeholders[1].width = int(prs.slide_width * 0.48)
+                    box = picture_rect(prs.slide_width, prs.slide_height, i == 0)
                     pic = slide.shapes.add_picture(images[i][0], int(box[0]), int(box[1]), width=int(box[2]))
                     fit_pptx_picture(pic, box)
                 except Exception:
