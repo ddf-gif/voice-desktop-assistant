@@ -1,20 +1,37 @@
-# 真实桌面操控原型（阶段4）
+# Windows 版开发说明
 
-在 Windows 上运行：双击 `启动助手.bat` 就行（不用敲命令）。或者：
+从项目根目录执行命令。默认入口是悬浮球，两个旧入口继续保留。
 
-```powershell
-python assistant.py
-```
+| 用途 | 命令 |
+| --- | --- |
+| 启动悬浮球 | `python -m prototype.assistant_float` |
+| 手动语音自测（使用千问） | `python -m prototype.voice_check` |
+| 悬浮球离线自检 | `python -m prototype.assistant_float --self-test` |
+| 终端版自检 | `python -m prototype.assistant --self-test` |
+| 旧版独立窗口 | `python -m prototype.assistant_gui` |
+| 工作流回归测试 | `python -m unittest discover -s tests -v` |
+| 汇总检查 | `python check.py` |
 
-先自检一下环境（不动任何文件）：`python assistant.py --self-test`
+## 代码导航
 
-然后输入指令（语音层接入后可直接说话）：
+- `assistant_float.py` 负责 Tk 窗口、任务分发、桌面操作和文档流程。
+- `commands.py` 负责拆分指令、解析意图和参数。消息正文保留为一个参数。
+- `tasks.py` 负责单工作线程、排队、停止和执行结果。只有 `Status.SUCCESS` 会继续复合指令并触发完成播报。单独排队的命令独立处理。
+- `action_policy.py` 负责视觉操作的参数检查、风险提示和逐次确认文案。
+- `file_ops.py` 负责桌面路径、回收站、下载整理、日志、文件版本校验与备份。
+- `office.py` 提供 Office 和 WPS 的 COM 兼容方法与空白文档模板。
+- `model_client.py` 管理千问模型列表、响应上限、超时和重试。
+- `image_search.py` 解析 Bing、Wikimedia 搜图结果并限制下载大小。
+- `speech.py` 负责语音分句、WebSocket 帧和 WinMM 录音。
+- `voice_check.py` 复用正式录音与转写流程，不提交命令。可用环境变量 `VOICE_ASSISTANT_MIC` 为悬浮球指定完整设备名，未匹配时使用系统默认麦克风。
+- `self_checks.py` 包含离线自检，部分检查基于源代码结构。`tests/` 通过实际调用验证任务的行为。
 
-- `新建PPT 跨境电商选品汇报` → 在桌面生成 6 页大纲 PPT 并打开
-- `整理下载文件夹` → 先预览分类，确认后真移动文件
-- `打开抖音` / `打开记事本` → 启动软件或网页
-- `删除 旧版汇报.pptx` → 二次确认后删除
+## 回归策略
 
-安全设计：移动、删除等动作先预览/确认；打开软件只走白名单（抖音/微信/记事本/计算器），语音听错也不会乱执行命令；删除只限桌面文件本身；同名文件自动加序号不覆盖；操作写入同目录 `操作日志.txt`。
+自检在单独进程和临时目录中运行。外部接口使用模拟对象，Windows 上会创建隐藏的 Tk 窗口检查展开和收起，不注册全局快捷键。测试会实际创建、保存和重新读取临时 PPT 文件。
 
-下一步：语音输入接千问 Paraformer / 豆包流式 ASR；大脑层做成 MCP 接口，豆包、千问、WorkBuddy 均可接入。
+接入新功能时，先给 `route` 增加明确的动作和参数。执行函数在等待返回、确认之后和产生实际影响前复查停止状态，明确返回结果。对修改已有文件的操作，使用临时副本验证失败时的行为。
+
+## 手工联调范围
+
+在测试账号和样例文稿中验证真实麦克风、千问账户模型可用性、不同缩放比例下的点击位置、Office 和 WPS 的 COM 接口、系统回收站和快捷键冲突。可以用测试消息检查确认弹窗，在发送前选择取消。

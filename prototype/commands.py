@@ -1,0 +1,368 @@
+"""不调用桌面或网络的中文指令解析。"""
+import re
+from pathlib import Path
+from dataclasses import dataclass
+
+if __package__:
+    from .file_ops import DESKTOP, known_folder_path
+else:
+    from file_ops import DESKTOP, known_folder_path
+
+_NON_PERSON_TARGETS = {"电脑", "手机", "桌面", "邮箱", "邮件", "微信", "抖音", "平板", "笔记本"}
+_NON_DM_MESSAGES = ("邮件", "邮箱", "文件", "图片", "照片", "红包", "位置", "短信")
+def parse_send(cmd):
+    """「给X发个你好 / 给X发条私信说你好 / 在抖音给X发消息：你好」-> (name, msg) 或 None。
+    防误判：「给电脑发个邮件」「给老板发个邮件」是邮件/设备，不是抖音私信，
+    返回 None 交给通用大脑，绝不默认走抖音。"""
+    raw = (cmd or "").strip()
+    if re.search(r"邮件|邮箱|短信", raw):
+        return None
+    cmd = re.sub(r"^在(抖音|微信)(里|上)?", "", raw)
+    m = re.search(r"给(.+?)(?:发送|发)(?:一条|条|个)?(?:微信消息|微信|私信|消息)?(?:说|：|:)?(.+)$", cmd)
+    if not m:
+        return None
+    name, msg = m.group(1).strip(), m.group(2).strip()
+    if name in _NON_PERSON_TARGETS or msg.startswith(_NON_DM_MESSAGES):
+        return None
+    if msg in ("消息", "私信", "一条消息", "一条私信"):
+        return None
+    return (name, msg) if name and msg else None
+
+def parse_topic(cmd):
+    cmd = re.sub(r"^(?:用|打开)\s*(?:WPS|PowerPoint|PPT)\s*(?:来)?(?=制作|做|生成|写|设计|新建|创建)", "", cmd, flags=re.I)
+    cmd = re.sub(r"^(?:制作|生成|设计)", "做", cmd)
+    m = re.search(r"PPT[\s，,：:]*(.+)$", cmd, re.I)
+    if m and len(m.group(1).strip()) >= 2 and m.group(1).strip() not in ("指南", "汇报", "课件", "演示"):
+        topic = m.group(1).strip()
+    else:
+        topic = re.sub(r"PPT.*$", "", cmd, flags=re.I)
+        topic = re.sub(r"^.*?(?:新建|创建|做|写|帮我|请)+", "", topic, flags=re.I)
+    topic = re.sub(r"^主题(?:是|为|[：:])\s*", "", topic.strip())
+    topic = re.sub(r"^(?:(?:一个|个|关于|的|一份|做|写)\s*)+", "", topic.strip())
+    topic = re.sub(r"(的|了)$", "", topic.strip())
+    if topic.endswith(("旅行", "旅游")) and "指南" in cmd:
+        topic += "指南"
+    return topic or "未命名汇报"
+
+
+_FOLDER_ALIASES = {"桌面": "Desktop", "下载": "Downloads", "文档": "Documents",
+                   "图片": "Pictures", "音乐": "Music", "视频": "Videos",
+                   "用户目录": "", "主目录": "", "个人文件夹": ""}
+# 明确规则：桌面/下载等系统位置不带「文件夹」也算文件夹；音乐/图片/视频/文档
+# 同时是软件名（酷狗音乐、QQ音乐、图片查看器），只有带「文件夹/目录」才算文件夹，
+# 否则按软件名打开。「打开我的音乐」-> 软件；「打开我的音乐文件夹」-> Music。
+_BARE_FOLDER_NAMES = {"桌面", "下载", "用户目录", "主目录", "个人文件夹"}
+
+def parse_folder_command(cmd, home=None):
+    """「打开下载文件夹/打开桌面/打开我的音乐文件夹/打开 D:\\资料」-> explorer 路径；不是返回 None。"""
+    cmd = normalize_command(cmd)
+    m = re.search(r"([A-Za-z]:\\[^\s，。；;]*)", cmd)
+    if m and re.search(r"打开|进入|去", cmd):
+        return str(Path(m.group(1))) if Path(m.group(1)).is_absolute() else m.group(1)
+    m = re.search(r"(?:打开|开启|进入|去)(?:我的)?(.+?)(?:文件夹|目录)?$", cmd)
+    if not m:
+        return None
+    name = m.group(1).strip(" 的了。")
+    has_folder_word = bool(re.search(r"文件夹|目录", cmd))
+    explicit_home = home is not None
+    home = Path(home) if home else Path.home()
+    if name in _FOLDER_ALIASES and (has_folder_word or name in _BARE_FOLDER_NAMES):
+        sub = _FOLDER_ALIASES[name]
+        if not sub:
+            return str(home)
+        # 没传 home 时用 SHGetKnownFolderPath 真实路径（OneDrive 重定向）
+        return str(home / sub) if explicit_home else str(known_folder_path(sub))
+    if has_folder_word and name and name not in ("这个", "那个"):
+        # 具名文件夹：在桌面和用户目录下找，找不到也交给 explorer 按桌面路径试
+        if name in (".", "..") or "/" in name or "\\" in name:
+            return None
+        desktop = home / "Desktop" if explicit_home else DESKTOP
+        for base in (desktop, home, home / "Documents"):
+            cand = base / name
+            if cand.is_dir():
+                return str(cand)
+        return str(desktop / name)
+    return None
+
+def parse_word_command(cmd):
+    """「打开Word写一篇关于春天的文章/用Word写一篇游记」-> 文章主题；不是返回 None。"""
+    cmd = normalize_command(cmd)
+    if re.search(r"PPT|演示文稿|幻灯片", cmd, re.I):
+        return None
+    if not re.search(r"Word|word|文档|文章|作文|游记|日记|总结|报告", cmd):
+        return None
+    m = re.search(r"(?:写|创作|生成)(?:一篇关于|一个关于|一篇|一个|关于|个|份)?(.+?)(?:的)?(?:文章|作文|游记|日记|总结|报告|文档)?$", cmd)
+    if not m:
+        return None
+    topic = m.group(1)
+    topic = re.sub(r"^(打开|用)?\s*(Word|word|WPS)?\s*(里|中)?", "", topic)
+    topic = re.sub(r"^(关于|一篇|的)+", "", topic.strip(" ，,。"))
+    topic = re.sub(r"(的文章|文章|作文)$", "", topic).strip()
+    if re.search(r"游记$", cmd) and not topic.endswith("游记"): topic += "游记"
+    if not topic or topic.lower() in ("word", "wps"):
+        return "未命名文章" if re.search(r"写", cmd) else None
+    return topic
+
+def parse_channel_send(cmd):
+    """带渠道的发消息：-> (渠道, 联系人, 内容)；渠道 微信/抖音；不是返回 None。
+    没写渠道默认抖音（保持旧行为）。"""
+    cmd = (cmd or "").strip()
+    if re.search(r"邮件|邮箱|短信", cmd):
+        return None  # 邮件不走抖音/微信私信路径，交通用大脑
+    channel = "微信" if re.search(r"^(?:(?:打开|开启|启动|在|用)?微信|给.+?发微信)", cmd) else "抖音"
+    cleaned = re.sub(r"^(打开|开启|启动)?(微信|抖音)(里|上|中)?[，,、]?", "", cmd)
+    parsed = parse_send(cleaned)
+    if not parsed:
+        return None
+    return (channel, parsed[0], parsed[1])
+
+# ---------- 指令泛化：说法变体统一归一化，不等用户逐个报案例 ----------
+_CMD_PREFIXES = ("麻烦你", "麻烦", "请你", "请", "帮我", "给我", "你帮我", "你给我", "你", "帮忙")
+def normalize_command(cmd):
+    """去掉礼貌前缀和语气后缀，让各种说法走同一条解析路径。
+    「麻烦你帮我打开QQ吧，谢谢」->「打开QQ」。"""
+    cmd = (cmd or "").strip(" \t，。；;！!？?")
+    changed = True
+    while changed:
+        changed = False
+        for pre in _CMD_PREFIXES:
+            if cmd.startswith(pre) and len(cmd) > len(pre):
+                cmd = cmd[len(pre):].lstrip(" ，,")
+                changed = True
+    cmd = re.sub(r"(谢谢你|谢谢|辛苦了)$", "", cmd).strip(" ，,。")
+    cmd = re.sub(r"(吧|啊|呀|啦|呢|嘛)$", "", cmd).strip(" ，,。")
+    return cmd
+
+_SPLIT_VERBS = "打开|开启|启动|运行|关闭|关掉|退出|删除|删掉|移除|新建|创建|建一个|给|做|写|换掉|插入|整理"
+def split_commands(cmd):
+    """复合指令拆分：「打开微信，然后关闭QQ」-> 两条；消息里的逗号不拆。"""
+    # 消息内容保留原文。先分离指令头，消息后的连接词不能再启动桌面动作。
+    raw = (cmd or "").strip()
+    while raw.startswith(_CMD_PREFIXES):
+        raw = next(raw[len(p):].lstrip(" ，,") for p in _CMD_PREFIXES if raw.startswith(p))
+    message = re.search(r"(?:(?:打开|开启|启动|在|用)?(?:微信|抖音)(?:里|上|中)?[，,、]?)?给[^，,。]{1,30}?发", raw)
+    if message:
+        prefix = raw[:message.start()].rstrip(" ，,、")
+        prefix = re.sub(r"(然后|接着|之后|同时|再|并且|并)$", "", prefix)
+        if not prefix or prefix != raw[:message.start()].rstrip() or raw[message.start()-1] in "，,、":
+            tail = raw[message.start():]
+            opened = re.fullmatch(r"(?:打开|开启|启动)(微信|抖音)", prefix.strip(" ，,、"))
+            if opened and tail.startswith("给") and not re.match(r"给.+?发微信", tail):
+                return [opened[1] + tail]
+            return (split_commands(prefix) if prefix else []) + [tail]
+    cmd = normalize_command(raw)
+    parts = re.split(r"(?:然后|接着|之后|同时|再(?=" + _SPLIT_VERBS + r")|，(?=" + _SPLIT_VERBS + r")|、(?=" + _SPLIT_VERBS + r")|并且(?=" + _SPLIT_VERBS + r")|并(?=" + _SPLIT_VERBS + r"))", cmd)
+    return [normalize_command(x) for x in parts if x and x.strip(" ，,。")]
+
+def _clean_target(name):
+    name = (name or "").strip(" 。，,、")
+    name = re.sub(r"^(桌面上的|桌面上|桌面|任务栏的|任务栏|我的|这个|那个)+", "", name)
+    name = re.sub(r"(软件|应用|图标|程序)$", "", name).strip(" 。，,")
+    return name
+
+def parse_open_command(cmd):
+    m = re.search(r"^(?:打开|开启|启动|运行)(.+)$", normalize_command(cmd))
+    return _clean_target(m.group(1)) if m else None
+
+def parse_close_command(cmd):
+    m = re.search(r"^(?:关闭|关掉|关上|退出)(.+)$", normalize_command(cmd))
+    if not m:
+        return None
+    name = _clean_target(m.group(1))
+    return name or None
+
+_CREATE_KINDS = [("文件夹|目录", "folder", "新建文件夹"), ("文本文档|文本文件|txt文件|记事本文件", "txt", "新建文本文档"),
+                 ("Word文档|word文档|文档", "docx", "新建文档"), ("Excel表格|excel表格|电子表格|表格", "xlsx", "新建表格"),
+                 ("PPT文件|ppt文件|演示文稿", "pptx", "新建演示文稿"), ("文件", "txt", "新建文件")]
+def parse_create_command(cmd):
+    """「新建文件夹叫学习项目/在桌面建一个Excel表格」-> (类型, 名字)；不是返回 None。
+    做 PPT 内容不走这里（handle 先判 PPT 主题），这里只建空文件。"""
+    cmd = normalize_command(cmd)
+    cmd = re.sub(r"^在桌面上?", "", cmd)
+    for pat, kind, default in _CREATE_KINDS:
+        m = re.search(r"^(?:新建|创建|建一个|建个|新增)(?:一个|个)?(?:" + pat + r")(.*)$", cmd, re.I)
+        if m:
+            name = m.group(1).strip(" 。，,")
+            name = re.sub(r"^(叫|名为|名字是|名称是)", "", name).strip()
+            return (kind, name or default)
+    return None
+
+_FILE_EXTS = "txt|docx|doc|xlsx|xls|pptx|ppt|png|jpg|jpeg|gif|pdf|zip|mp3|mp4"
+def parse_delete_command(cmd):
+    """删桌面文件/文件夹 -> 名字；'last'=刚才新建的那个；图片指令不走这里。"""
+    cmd = normalize_command(cmd)
+    if re.search(r"图片|照片|这张图|那张图", cmd) and not re.search(r"\.(?:" + _FILE_EXTS + r")$", cmd, re.I):
+        return None
+    m = re.search(r"^(?:删除|删掉|移除|去掉)(.+)$", cmd)
+    if not m:
+        return None
+    rest = m.group(1).strip(" 。，,")
+    if re.fullmatch(r"(它|刚才那个|刚才的|这个|那个)(文本文档|文件|文件夹)?", rest):
+        return "last"
+    explicit = bool(re.search(r"桌面", rest))
+    name = re.sub(r"^桌面上的?", "", rest).strip()
+    if re.search(r"\.(?:" + _FILE_EXTS + r")$", name, re.I):
+        return name
+    if name.endswith(("文件夹", "目录")):
+        return re.sub(r"(文件夹|目录)$", "", name).strip() or name
+    if name.endswith("文本文档"):
+        return name + ".txt"
+    if explicit and name:
+        return name
+    return None  # 「删除微信好友」这类交给大脑，不误删
+
+def parse_rename_command(cmd):
+    m = re.search(r"^把(.+?)(?:重命名为|改名为|改成|换成)(.+)$", normalize_command(cmd))
+    if not m:
+        return None
+    old = re.sub(r"^桌面上的?", "", m.group(1).strip(" 。，,"))
+    new = m.group(2).strip(" 。，,")
+    return (old, new) if old and new else None
+
+_KNOWN_FILE_EXTS = set(_FILE_EXTS.split("|")) | {
+    "md", "csv", "json", "py", "html", "htm", "log", "ini", "bat", "exe", "msi",
+    "7z", "rar", "gz", "tar", "webp", "bmp", "wav", "flac", "mov", "avi", "mkv",
+    "epub", "rtf", "odt", "wps", "et", "dps"}
+def renamed_file_name(new_name, old_suffix):
+    """重命名后的文件名：新名带已知扩展名（或与原扩展名相同）按用户写的来；
+    否则补回原扩展名。「笔记.txt 改名为 v1.0」-> v1.0.txt，不丢 .txt。"""
+    new_name = (new_name or "").rstrip(".")
+    if not old_suffix:
+        return new_name
+    suffix = Path(new_name).suffix.lower()
+    if suffix == old_suffix.lower() or suffix[1:] in _KNOWN_FILE_EXTS:
+        return new_name
+    return new_name + old_suffix
+
+def parse_open_file_command(cmd):
+    m = re.search(r"^(?:打开|开启)(?:桌面上的?)?(.+\.(?:" + _FILE_EXTS + r"))$", normalize_command(cmd), re.I)
+    return m.group(1).strip() if m else None
+
+# ---------- 整理下载文件夹（自阶段4 assistant.py 迁移） ----------
+
+
+def parse_organize_downloads(cmd):
+    """「整理下载文件夹/整理下载/把下载文件夹整理一下」-> True；不是返回 False。
+    只认整句：打开/删除下载文件夹、整理桌面、整理下载里的图片都不走这里，
+    分别交给文件夹/删除/通用大脑，绝不误判成批量移动。"""
+    cmd = normalize_command(cmd)
+    return bool(
+        re.fullmatch(r"(?:整理|清理|归类)(?:一下)?(?:我的)?下载(?:文件夹|目录)?(?:一下)?", cmd)
+        or re.fullmatch(r"把(?:我的)?下载(?:文件夹|目录)?(?:整理|清理|归类)(?:一下)?", cmd))
+
+
+def parse_interrupt(cmd):
+    """执行中插话：「停下/别做了」-> stop；「改成打开QQ」-> ('redirect', 新指令)。"""
+    cmd = normalize_command(cmd)
+    if re.fullmatch(r"(停下|停|停止|别做了|不要做了|取消|算了|停一下)", cmd):
+        return ("stop", None)
+    m = re.search(r"^(?:改成|换成|改为|不要这个了?)(.+)$", cmd)
+    if m and m.group(1).strip():
+        return ("redirect", normalize_command(m.group(1)))
+    return None
+
+
+_CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+           "七": 7, "八": 8, "九": 9, "十": 10}
+
+def parse_page_ref(cmd):
+    """「第N页/第N张/封面」-> 0 起页下标；没说页码默认 0（封面图）。"""
+    cmd = cmd or ""
+    if "封面" in cmd:
+        return 0
+    m = re.search(r"第\s*(\d+|[一二两三四五六七八九十]+)\s*(?:页|张)", cmd)
+    if not m:
+        return 0
+    token = m.group(1)
+    if len(token) > 4:
+        return -1
+    if token.isdigit():
+        n = int(token)
+    elif token.startswith("十") and len(token) == 2:  # 十一~十九
+        n = 10 + _CN_NUM.get(token[1], 0)
+    elif len(token) == 3 and token[1] == "十":
+        n = 10 * _CN_NUM[token[0]] + _CN_NUM[token[2]]
+    elif token.endswith("十") and len(token) == 2:  # 二十/三十
+        n = _CN_NUM.get(token[0], 0) * 10
+    else:
+        n = _CN_NUM.get(token, 0)
+    return n - 1
+
+def parse_picture_command(cmd):
+    """PPT 图片指令 -> (动作, 页下标, 关键词或None)；不是这类指令返回 None。
+    换图/删图/插图都走确定性路径，不进视觉大脑点插入对话框。"""
+    cmd = (cmd or "").strip()
+    if not re.search(r"图片|照片|这张图|那张图|一张图|换图|删图|插图|一张.+图", cmd):
+        return None
+    page = parse_page_ref(cmd)
+    if re.search(r"(删掉|删除|去掉|移除|不要).{0,12}(图片|照片|图)|(图片|照片|这张图|那张图).{0,6}(删掉|删除|去掉|移除|删了)", cmd):
+        return ("delete", page, None)
+    if re.search(r"(换掉|换一张|换个|换|替换).{0,12}(图片|照片|图)|(图片|照片|这张图|那张图).{0,6}(换掉|替换|换)", cmd):
+        return ("replace", page, None)
+    if re.search(r"插入|加一张|加个|添加|放一张|放进|放上", cmd):
+        return ("insert", page, extract_image_keyword(cmd))
+    return None
+
+def extract_image_keyword(cmd):
+    """从插图指令抽搜图关键词：「搜索河南老君山的图片插入到第一页」-> 河南老君山。
+    抽不到返回空串，调用方退回用 PPT 主题搜。"""
+    cmd = (cmd or "").strip()
+    patterns = [
+        r"(?:搜索|搜一下|搜|查找|找一下|找)(.+?)(?:的)?(?:图片|照片|图)(?:插入|放|加|到|$|，|,)",
+        r"(?:加一张|加个|添加|插入|放一张|放上)(?:一张|个)?(.+?)(?:的)?(?:图片|照片|图)(?:到|进|在|$|，|,)",
+        r"(.+?)(?:的)(?:图片|照片)(?:插入|放进|加到)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, cmd)
+        if m:
+            kw = m.group(1)
+            kw = re.sub(r"第\s*(\d+|[一二两三四五六七八九十]+)\s*(?:页|张)", "", kw)
+            kw = re.sub(r"^(去浏览器|在浏览器里?|浏览器里?|帮我|请|给|到|进|在|的)+", "", kw.strip())
+            kw = re.sub(r"(的|了)$", "", kw.strip(" ，,。"))
+            if kw and kw not in ("一张", "个", "图片", "图"):
+                return kw
+    return ""
+
+
+@dataclass(frozen=True)
+class Intent:
+    action: str
+    args: tuple = ()
+
+
+def route(command):
+    """先识别消息、文件和动作，PPT 关键词本身不触发创建。"""
+    if sent := parse_channel_send(command):
+        return Intent("send_message", sent)
+    cmd = normalize_command(command)
+    if parse_interrupt(cmd):
+        return Intent("interrupt", (cmd,))
+    if name := parse_open_file_command(cmd):
+        return Intent("open_desktop_file", (name,))
+    if name := parse_delete_command(cmd):
+        return Intent("delete_desktop_item", (name,))
+    if renamed := parse_rename_command(cmd):
+        if not parse_picture_command(cmd) or "改名" in cmd or "重命名" in cmd:
+            return Intent("rename_desktop_item", renamed)
+    if created := parse_create_command(cmd):
+        return Intent("create_desktop_item", created)
+    if closed := parse_close_command(cmd):
+        return Intent("close_app", (closed,))
+    if pic := parse_picture_command(cmd):
+        return Intent("edit_ppt_picture", pic)
+    if parse_organize_downloads(cmd):
+        return Intent("organize_downloads")
+    if topic := parse_word_command(cmd):
+        return Intent("write_word_article", (topic,))
+    ppt_cmd = re.sub(r"(?<![a-z])W\s+P\s+S(?![a-z])", "WPS", cmd, flags=re.I)
+    ppt_cmd = re.sub(r"P\s+P\s+T(?![a-z])", "PPT", ppt_cmd, flags=re.I)
+    if (re.search(r"PPT(?![a-z])|演示文稿|幻灯片", ppt_cmd, re.I)
+            and re.search(r"^(?:新建|创建|制作|做|生成|写|设计|PPT[ ，,：:]|(?:用|打开)\s*(?:WPS|PPT|PowerPoint).*?(?:制作|做|生成|写|设计|新建|创建))", ppt_cmd, re.I)):
+        topic = parse_topic(re.sub(r"演示文稿|幻灯片", "PPT", ppt_cmd))
+        prefer_wps = re.match(r"^(?:用|打开)\s*WPS", ppt_cmd, re.I)
+        return Intent("make_ppt", (topic, True) if prefer_wps else (topic,))
+    if folder := parse_folder_command(cmd):
+        return Intent("open_folder", (folder,))
+    if opened := parse_open_command(cmd):
+        return Intent("open_app", (opened,))
+    return Intent("brain_loop", (cmd,))

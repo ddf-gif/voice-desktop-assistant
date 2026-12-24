@@ -9,7 +9,12 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, scrolledtext
 
-DESKTOP = Path.home() / "Desktop"
+if __package__:
+    from .file_ops import DESKTOP, sanitize_filename, unique_path
+    from .commands import split_commands, route
+else:
+    from file_ops import DESKTOP, sanitize_filename, unique_path
+    from commands import split_commands, route
 APPS = {"抖音": "https://www.douyin.com", "微信": "WeChat", "记事本": "notepad",
         "计算器": "calc", "WPS": "wps", "PowerPoint": "powerpnt"}
 
@@ -46,6 +51,9 @@ class App:
         self.say("助手", "你好，我在。试试说：帮我做个跨境电商选品汇报 PPT，或者：打开抖音，给李佳乐发个你好。")
 
     def say(self, who, msg):
+        if threading.current_thread() is not threading.main_thread():
+            self.root.after(0, self.say, who, msg)
+            return
         self.log.configure(state="normal")
         self.log.insert("end", f"{who}：{msg}\n")
         self.log.see("end"); self.log.configure(state="disabled")
@@ -67,38 +75,51 @@ class App:
             pass
 
     def send(self):
+        if getattr(self, "_busy", False):
+            self.say("助手", "上一条还未完成，请稍候。")
+            return
         cmd = self.entry.get().strip()
         if not cmd: return
         self.entry.delete(0, "end")
         self.say("你", cmd)
+        self._busy = True
         threading.Thread(target=self.run, args=(cmd,), daemon=True).start()
 
     def run(self, cmd):
-        # 复合指令拆分
-        parts = [p.strip() for p in re.split(r"然后|接着|并|，|,|。", cmd) if p.strip()]
-        for part in parts:
-            self.handle(part)
-        self.say("助手", "做完了，还有什么要我做的？")
+        try:
+            for part in split_commands(cmd):
+                if not self.handle(part):
+                    break
+        except Exception as exc:
+            self.say("助手", f"执行失败：{exc}")
+        finally:
+            self._busy = False
 
     def handle(self, cmd):
-        if m := re.search(r"(?:新建|创建|做|写).*?PPT[:：]?\s*(.*)", cmd, re.I):
-            topic = re.sub(r"^(一个|个|的)", "", m.group(1).strip()) or "未命名汇报"
-            self.make_ppt(topic)
-        elif m := re.search(r"给(.+?)发(?:个|条|一条)?(.+)", cmd):
-            name, msg = m.group(1), m.group(2)
-            self.step(f"准备给{name}发消息「{msg}」")
-            if messagebox.askyesno("发送确认", f"给{name}发送「{msg}」？\n（当前原型会打开抖音并定位私信，真正点击发送需下一步接入屏幕操控）"):
-                self.step("已确认。打开抖音私信页…")
-                webbrowser.open("https://www.douyin.com")
-                self.say("助手", f"抖音已打开。自动找到{name}并发送，是下一阶段的屏幕操控层，正在做。")
-            else:
-                self.say("助手", "已取消发送。")
-        elif m := re.search(r"打开(.+)", cmd):
-            self.open_app(m.group(1).strip())
-        elif "整理" in cmd and "下载" in cmd:
-            self.say("助手", "整理下载文件夹在终端版里，界面版下一版接上。")
-        else:
-            self.say("助手", f"「{cmd}」我还没学会。可以试试做 PPT、打开抖音、给某人发消息。")
+        intent = route(cmd)
+        if intent.action == "make_ppt":
+            self.make_ppt(*intent.args)
+            return True
+        if intent.action == "send_message":
+            channel, name, msg = intent.args
+            self.say("助手", f"{channel}草稿，收件人{name}，内容「{msg}」。未发送。")
+            if channel == "抖音":
+                done = threading.Event()
+                answer = []
+                def ask():
+                    try:
+                        answer.append(messagebox.askyesno("打开抖音", "只打开网页，不发送消息。继续吗？", default="no"))
+                    finally:
+                        done.set()
+                self.root.after(0, ask)
+                done.wait()
+                if answer and answer[0]:
+                    webbrowser.open("https://www.douyin.com")
+            return False
+        if intent.action == "open_app":
+            return self.open_app(*intent.args)
+        self.say("助手", "该操作请在悬浮球版使用。")
+        return False
 
     def open_app(self, name):
         target = APPS.get(name)
@@ -108,19 +129,15 @@ class App:
         if target.startswith("http"): webbrowser.open(target)
         elif name == "WPS" and find_wps(): subprocess.Popen([find_wps()])
         else: subprocess.Popen([target], shell=False)
-        self.say("助手", f"{name}已打开。")
+        self.say("助手", f"已请求打开{name}。")
+        return True
 
     def make_ppt(self, topic):
         wps = find_wps()
         self.step("先打开 WPS…" if wps else "没找到 WPS，用默认程序打开…")
         if wps: subprocess.Popen([wps]); time.sleep(2)
         self.step(f"新建演示文稿：{topic}")
-        try:
-            from pptx import Presentation
-        except ImportError:
-            self.step("第一次用，安装生成 PPT 的组件…")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "python-pptx", "-q"])
-            from pptx import Presentation
+        from pptx import Presentation
         prs = Presentation()
         slides = [topic, "背景与问题", "市场与机会", "方案与选品", "数据与验证", "总结与下一步"]
         for i, title in enumerate(slides):
@@ -129,16 +146,14 @@ class App:
             if i > 0 and len(slide.placeholders) > 1:
                 slide.placeholders[1].text = "（待补充）"
             self.step(f"第 {i+1} 页：{title}")
-        safe = re.sub(r'[\\/:*?"<>|]', "", topic).strip() or "未命名汇报"
-        out = DESKTOP / f"{safe}.pptx"
-        n = 1
-        while out.exists():
-            out = DESKTOP / f"{safe} ({n}).pptx"; n += 1
-        prs.save(out)
+        safe = sanitize_filename(topic, default="未命名汇报")
+        out = unique_path(DESKTOP / f"{safe}.pptx")
+        with out.open("xb") as stream:
+            prs.save(stream)
         self.step(f"保存到桌面：{out.name}")
         if wps: subprocess.Popen([wps, str(out)])
         elif hasattr(os, "startfile"): os.startfile(out)
-        self.say("助手", f"PPT 做好了，共 {len(slides)} 页，已在 WPS 里打开，你看着改就行。")
+        self.say("助手", f"PPT 做好了，共 {len(slides)} 页，已保存到桌面。")
 
 if __name__ == "__main__":
     root = tk.Tk(); App(root); root.mainloop()

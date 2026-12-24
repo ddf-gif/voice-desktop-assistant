@@ -1,4 +1,9 @@
 key.txt
-__pycache__/
-*.pyc
 操作日志.txt
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.pytest_cache/
+助手备份/
