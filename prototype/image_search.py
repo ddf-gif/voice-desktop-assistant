@@ -98,9 +98,18 @@ def parse_wikimedia(data):
                 out.append({"url": url, "source": info.get("descriptionurl") or url})
     return out
 
+_DURATION = r"[一二两三四五六七八九十\d]+\s*[天日]"
+_TRAVEL = r"旅行|旅游|自由行|自驾游|游玩"
+
+
+def is_travel_topic(topic):
+    return bool(re.search(rf"{_TRAVEL}|{_DURATION}游", topic))
+
+
 def travel_destination(topic):
-    """去掉标题末尾的行程时长和文稿类型，保留目的地名。"""
-    city = re.sub(r"(?:旅行|旅游|指南|攻略|[一二两三四五六七八九十\d]+[天日]游?|\s)+$", "", topic)
+    """去掉行程时长和旅行类型，保留目的地名。"""
+    city = re.sub(rf"^{_DURATION}\s*的?\s*", "", topic.strip())
+    city = re.sub(rf"(?:{_TRAVEL}|指南|攻略|{_DURATION}游?|\s)+$", "", city)
     return city or topic
 
 
@@ -112,7 +121,7 @@ def image_query(topic, title, is_cover=False):
     # “地铁”搜索结果常含过期的线路图，优先使用交通枢纽外观。
     detail = {"美食推荐": "特色美食", "住宿与交通": "火车站",
               "行程概览": "历史街区", "预算与小贴士": "城市夜景"}
-    if title in detail and any(word in topic for word in ("旅行", "旅游", "攻略", "指南")):
+    if title in detail and is_travel_topic(topic):
         return f"{travel_destination(topic)}{detail[title]}"
     return f"{topic} {title}"
 

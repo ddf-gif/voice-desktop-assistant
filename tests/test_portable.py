@@ -83,7 +83,7 @@ class PortableTests(unittest.TestCase):
             bodies = {title: "说明目标\n检查结果", "下一步": "继续跟进"}
             with patch.object(app, "DESKTOP", self.folder), patch.object(app, "find_wps", return_value=None), \
                     patch.object(app.os, "startfile", create=True):
-                self.ui._make_ppt_file(title, slides, bodies, {1: (str(image), "")}, [])
+                self.ui._make_ppt_file(title, slides, bodies, {1: (str(image), "")})
             prs = Presentation(self.ui._last_ppt)
             self.assertAlmostEqual(prs.slide_width / prs.slide_height, 16/9)
             self.assertEqual(prs.slides[1].placeholders[1].text, bodies[title])

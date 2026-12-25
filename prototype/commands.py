@@ -344,6 +344,14 @@ def route(command):
     if renamed := parse_rename_command(cmd):
         if not parse_picture_command(cmd) or "改名" in cmd or "重命名" in cmd:
             return Intent("rename_desktop_item", renamed)
+    # 只有明确指定主题时才把“新建演示文稿”转成内容生成，保留命名空文件的语义。
+    themed = re.match(
+        r"^(?:(?:用|打开)\s*(WPS|PowerPoint|PPT)\s*(?:来)?)?(?:在桌面上?)?"
+        r"(?:新建|创建|建一个|建个|新增|制作|做|生成|写|设计)\s*(?:一个|个|一份)?\s*"
+        r"(?:演示文稿|PPT(?:文件)?|幻灯片)[\s，,：:]*(?:主题\s*(?:是|为|[：:])|关于)"
+        r"[\s，,：:]*(\S.*)$", cmd, re.I)
+    if themed:
+        return Intent("make_ppt", (themed[2], True) if (themed[1] or "").upper() == "WPS" else (themed[2],))
     if created := parse_create_command(cmd):
         return Intent("create_desktop_item", created)
     if closed := parse_close_command(cmd):

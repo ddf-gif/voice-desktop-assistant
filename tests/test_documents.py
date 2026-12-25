@@ -165,7 +165,7 @@ class FileTests(unittest.TestCase):
         old.Delete.assert_not_called()
 
     def test_fallback_builds_real_pptx(self):
-        result = self.ui._make_ppt_file("汇报", ["汇报", "内容"], {"内容": "示例文字"}, {}, [])
+        result = self.ui._make_ppt_file("汇报", ["汇报", "内容"], {"内容": "示例文字"}, {})
         self.assertIs(result, Status.SUCCESS)
         prs = Presentation(str(self.root / "汇报.pptx"))
         self.assertEqual(len(prs.slides), 2)

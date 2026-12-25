@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import unicodedata
 
+from .image_search import is_travel_topic
 from .office import com_item
 
 FONT = "Microsoft YaHei"
@@ -17,7 +18,7 @@ class Theme:
 
 
 def slide_titles(topic):
-    if any(word in topic for word in ("旅游", "旅行", "自由行", "自驾游", "游玩", "日游", "天游")):
+    if is_travel_topic(topic):
         return [topic, "行程概览", "必去景点", "美食推荐", "住宿与交通", "预算与小贴士"]
     if any(word in topic for word in ("选品", "电商", "带货")):
         return [topic, "背景与问题", "市场与机会", "方案与选品", "数据与验证", "总结与下一步"]

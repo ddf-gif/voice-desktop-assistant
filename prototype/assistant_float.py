@@ -1380,9 +1380,32 @@ class FloatApp(TaskRunner):
                           timeout=timeout, interval=0.12, stop_event=self._stop)
 
     # ---- 聆听会话：每轮一个 token，旧线程只能关自己那轮 ----
+    def _cancel_review_timer_locked(self):
+        timer = getattr(self, "_review_timer", None)
+        if timer is not None:
+            timer.cancel()
+            self._review_timer = None
+
+    def _start_review_timer(self, session):
+        """首帧开始计时，重连沿用同一时限。超时无需等待下一帧。"""
+        def expire():
+            if self._end_listen_session(session):
+                self.say("助手", "20 秒内未收到完整句子。可右键悬浮球检查麦克风。")
+
+        with self._listen_lock:
+            if (session != self._listen_session or not self._listening
+                    or getattr(self, "_review_timer", None) is not None):
+                return
+            timer = threading.Timer(20, expire)
+            timer.daemon = True
+            self._review_timer = timer
+            timer.start()
+
     def _begin_listen_session(self):
         self._ensure_concurrency()
         with self._listen_lock:
+            self._cancel_review_timer_locked()
+            self._listen_stop.set()
             self._listen_session += 1
             session = self._listen_session
             self._listening = True
@@ -1400,6 +1423,7 @@ class FloatApp(TaskRunner):
         with self._listen_lock:
             if session != self._listen_session:
                 return False
+            self._cancel_review_timer_locked()
             self._listening = False
             self._listen_stop.set()
             self._listen_session += 1  # 使本轮所有旧线程 token 失效
@@ -1432,10 +1456,7 @@ class FloatApp(TaskRunner):
             self._mic_allowed = True
         if not self.qwen_key():
             self.say("助手", "请右键悬浮球选择千问密钥文件，再点说话。")
-            if self._ui_call(lambda: messagebox.askyesno(
-                    "未配置千问密钥", "可右键悬浮球选择千问密钥文件。现在改用 Windows 听写吗？"
-                    "听写内容会进入当前输入框，需要手动执行。", default="no")):
-                self._voice_winh()
+            self._offer_dictation("未配置千问密钥", "可右键悬浮球选择千问密钥文件。", self._listen_session)
             return
         self._clear_status()  # 不清输入框：用户草稿保留，识别文字进状态标签
         session, stop_event = self._begin_listen_session()
@@ -1448,8 +1469,29 @@ class FloatApp(TaskRunner):
         self._ensure_concurrency()
         with self._listen_lock:
             session, listening = self._listen_session, self._listening
-        if listening and self._end_listen_session(session):
+        # 即使麦克风已关，也要取消正在排队或弹窗核对的结果。
+        if self._end_listen_session(session) and listening:
             self.say("助手", "已停止聆听。")
+
+    def _offer_dictation(self, title, detail, token):
+        def available():
+            return (self._is_current_listen(token) and not self._listening
+                    and not getattr(self, "_closing", False) and not local_mode()
+                    and getattr(self, "expanded", False) and self.entry is not None)
+
+        def ask():
+            if not available():
+                return
+            if sys.platform != "win32":
+                self.show_error(title, detail)
+                return
+            confirmed = messagebox.askyesno(
+                title, detail + "\n现在改用 Windows 听写吗？听写内容会进入当前输入框，需要手动执行。",
+                default="no", parent=self.root)
+            if confirmed and available():
+                self._voice_winh()
+
+        self._post_ui(ask)
 
     def _voice_winh(self):
         """实时识别不可用时的回退：Win+H 听写进输入框，手动点发送。"""
@@ -1460,6 +1502,9 @@ class FloatApp(TaskRunner):
             if self.entry is not None:
                 self.entry.configure(fg="#22262e")
                 self.entry.focus_set()
+                if self.entry.focus_get() is not self.entry:
+                    self.say("助手", "输入框未获得焦点。请点击助手输入框，再按 Win+H。")
+                    return
             else:
                 return
             try:
@@ -1470,14 +1515,14 @@ class FloatApp(TaskRunner):
             except Exception: pass
         self._post_ui(do)
 
-    def _show_interim(self, text):
+    def _show_interim(self, text, session=None):
         # 识别文字进独立状态标签（限频：中间结果最多约 7 次/秒，只留最新）
         self._ensure_concurrency()
         now = time.monotonic()
         if now - self._interim_at < 0.15:
             return
         self._interim_at = now
-        token = self._listen_session
+        token = self._listen_session if session is None else session
         self._post_ui(lambda: self._is_current_listen(token) and self._set_status_text(text), kind="status")
 
     def _review_sentence(self, text, token):
@@ -1507,7 +1552,7 @@ class FloatApp(TaskRunner):
             return  # 旧会话迟到结果不显示不执行
         display, final = assembler.feed(text, sentence_end)
         if display:
-            self._show_interim(display)
+            self._show_interim(display, session)
         if not final:
             return
         if getattr(self, "_review_voice", False) and session is not None:
@@ -1540,7 +1585,7 @@ class FloatApp(TaskRunner):
                 submitted = self._submit_cmd(final)
             else:
                 submitted = None
-        self._show_interim(final)
+        self._show_interim(final, session)
         if action == "stop":
             self.stop()
             self.say("助手", "已请求停止，继续听你说。")
@@ -1559,7 +1604,7 @@ class FloatApp(TaskRunner):
 
     def _listen_loop(self, session=None, stop_event=None):
         """零依赖 Paraformer WebSocket + 麦克风采集。断线自动重连 2 次，
-        仍失败弹窗说明并回退 Win+H。session token 贯穿全程。
+        仍失败弹窗说明，经用户确认后改用 Win+H。session token 贯穿全程。
         每条连接一个 conn_stop：接收线程任何退出都置位，防假聆听。"""
         import json as json_mod, uuid
         self._ensure_concurrency()
@@ -1663,22 +1708,16 @@ class FloatApp(TaskRunner):
 
     def _listen_error(self, detail, session=None):
         self._ensure_concurrency()
-        if session is not None:
-            if not self._end_listen_session(session):
-                return  # 旧会话的错误，不关新会话、不弹窗
-        else:
-            with self._listen_lock:
-                self._listening = False
-                self._listen_stop.set()
+        if session is None:
+            session = self._listen_session
+        if not self._end_listen_session(session):
+            return
         hint = ""
         try:
             if self.qwen_key().startswith("sk-sp-"):
                 hint = "\n你的 Key 是套餐专属（sk-sp-），可能不适用于语音识别；可在百炼控制台另建通用 API Key 放进 key.txt。"
         except Exception: pass
-        try:
-            self.show_error("实时语音没启动", f"{detail[:300]}{hint}\n已回退到 Win+H 听写，说完点发送。")
-        except Exception: pass
-        self._voice_winh()
+        self._offer_dictation("实时语音没启动", f"{detail[:300]}{hint}", session + 1)
 
     def _pump_mic(self, ws, stop_event=None, conn_stop=None):
         """麦克风 PCM 16k 单声道 -> WebSocket 二进制帧。帧队列有界（丢旧帧），
@@ -1730,17 +1769,22 @@ class FloatApp(TaskRunner):
         def _stopped():
             return stop_event.is_set() or (conn_stop is not None and conn_stop.is_set())
         ready = False
-        first_frame = None
         last_sound = None
         review = getattr(self, "_review_voice", False)
         token = self._listen_session
         def submit(data, ts):
-            nonlocal ready, first_frame, last_sound
-            if not data or _stopped() or self._frame_muted(ts):
+            nonlocal ready, last_sound
+            if not data or _stopped():
+                return
+            if review and not ready:
+                self._start_review_timer(token)
+            if self._frame_muted(ts):
                 return
             ws.send(data, 0x2)
+            if stop_event.is_set():
+                return
             if not ready:
-                first_frame = last_sound = time.monotonic()
+                last_sound = time.monotonic()
                 self.say("助手", "请说话，说完后核对文字。" if review else "● 聆听中…说完自动执行")
                 ready = True
             if hasattr(self, "_voice_button") and not _stopped():
@@ -1748,10 +1792,6 @@ class FloatApp(TaskRunner):
                 now = time.monotonic()
                 if peak >= 500:
                     last_sound = now
-                if review and now - first_frame >= 20:
-                    if self._end_listen_session(token):
-                        self.say("助手", "20 秒内未收到完整句子。可右键悬浮球检查麦克风。")
-                    return
                 state = "声音较小" if now - last_sound > 4 else "正在聆听"
                 level = min(12, (peak/14000)**.5*12) if peak > 70 else 0
                 self._post_ui(lambda: self._is_current_listen(token) and self._sync_voice(state, level))
@@ -2954,12 +2994,25 @@ class FloatApp(TaskRunner):
         if self._stop.is_set():
             return Status.STOPPED
         done = {"replace": "换好了", "delete": "删掉了", "insert": "插好了"}[action]
-        self.say("助手", f"第{page+1}页的图片{done}，重新打开看。")
-        wps = find_wps()
-        if wps:
-            subprocess.Popen([wps, str(ppt)])
-        elif hasattr(os, "startfile"):
-            os.startfile(ppt)
+        self.say("助手", f"第{page+1}页的图片{done}，已保存。")
+        return self._open_saved_ppt(ppt)
+
+    def _open_saved_ppt(self, path):
+        """保存成功与打开成功分别处理。WPS 不可用时尝试系统关联。"""
+        if self._stop.is_set():
+            return Status.STOPPED
+        try:
+            wps = find_wps()
+            if wps:
+                subprocess.Popen([wps, str(path)])
+                return Status.SUCCESS
+        except OSError:
+            pass
+        try:
+            os.startfile(path)
+        except (OSError, AttributeError):
+            self.say("助手", f"已保存 {Path(path).name}，未能自动打开。请手动打开查看。")
+            return Status.PARTIAL
         return Status.SUCCESS
 
     def llm_bodies(self, topic, slides):
@@ -3100,7 +3153,6 @@ class FloatApp(TaskRunner):
             self.say("助手", "以下页面使用本地提纲：" + "、".join(missing))
         if images:
             self.say("助手", f"找到 {len(images)} 张图，开始做 PPT…")
-        sources = [f"第{i+1}页图片来源：{src}" for i, (_path, src) in sorted(images.items())]
         # 优先用 COM 在 WPS/PowerPoint 里现场一页页建，你看着它做。
         # 空文档建页失败可切换后端，已有正文时保留现场。
         try:
@@ -3117,6 +3169,7 @@ class FloatApp(TaskRunner):
                 if self._stop.is_set():
                     self.say("助手", "已停下，PPT 未保存。"); return Status.STOPPED
                 pres, slides_done = None, 0
+                sources, warnings = [], []
                 try:
                     with com_session():
                         app = com_dispatch(win32com_client, prog)
@@ -3164,9 +3217,11 @@ class FloatApp(TaskRunner):
                                         try: com_item(slide.Shapes.Placeholders, 2).Width = pw * 0.48
                                         except Exception: pass
                                     pic = com_add_picture(slide, images[i][0], box)
+                                    if images[i][1]:
+                                        sources.append(f"第{i+1}页图片来源：{images[i][1]}")
                                     fit_com_picture(pic, box, images[i][0])
                                 except Exception:
-                                    pass  # 放图失败跳过，不中断建页
+                                    warnings.append(f"第{i+1}页配图未完成")
                             com_select_slide(slide)
                             slides_done = i + 1
                             self._stop.wait(0.4)  # 短暂停顿让你看见这页，可打断
@@ -3177,7 +3232,7 @@ class FloatApp(TaskRunner):
                                 notes = com_item(pres.Slides, com_count(pres.Slides)).NotesPage
                                 com_item(notes.Shapes.Placeholders, 2).TextFrame.TextRange.Text = "\n".join(sources)
                             except Exception:
-                                pass
+                                warnings.append("图片来源未写入备注")
                         safe = sanitize_filename(topic, default="未命名汇报")
                         ensure_dir(DESKTOP)
                         out = unique_path(DESKTOP / f"{safe}.pptx")
@@ -3187,8 +3242,7 @@ class FloatApp(TaskRunner):
                         except Exception as exc:
                             raise PptPartialError(f"已写入 {out.name}，但保存校验失败。请检查文稿。{exc}") from exc
                         self._last_ppt = str(out)
-                        self.say("助手", ppt_completion(slides, bodies))
-                        return Status.SUCCESS
+                        return self._report_saved_ppt(slides, bodies, warnings)
                 except PptPartialError:
                     raise
                 except PresentationBusy as exc:
@@ -3205,7 +3259,7 @@ class FloatApp(TaskRunner):
                     append_brain_log(f"PPT COM 失败（{prog}，已建 {slides_done} 页）：{e}")
                     try:
                         with com_session():
-                            com_close_pres(pres)  # 关半成品，不弹保存询问
+                            com_close_pres(pres)
                     except Exception:
                         pass
                     if prog == programs[0]:
@@ -3217,16 +3271,19 @@ class FloatApp(TaskRunner):
                 append_brain_log(f"PPT COM 两路都失败，回退文件方式：{com_error}")
         else:
             self.say("助手", "COM 没连上，改用文件方式做 PPT…")
-        return self._make_ppt_file(topic, slides, bodies, images, sources)
+        return self._make_ppt_file(topic, slides, bodies, images)
 
-    def _make_ppt_file(self, topic, slides, bodies, images, sources):
+    def _report_saved_ppt(self, slides, bodies, warnings):
+        message = ppt_completion(slides, bodies)
+        if warnings:
+            message += "、".join(warnings) + "。"
+        self.say("助手", message)
+        return Status.PARTIAL if warnings else Status.SUCCESS
+
+    def _make_ppt_file(self, topic, slides, bodies, images):
         """COM 不可用/建页失败时的回退：python-pptx 生成文件再打开给用户看。
         内容/配图与现场版完全一致，不降级成占位模板。"""
-        wps = find_wps()
-        if wps:
-            subprocess.Popen([wps])
-            wait_until(lambda: title_contains(self._foreground_title(), "WPS"),
-                       timeout=5.0, interval=0.2, stop_event=self._stop)
+        sources, warnings = [], []
         try:
             from pptx import Presentation
         except ImportError:
@@ -3252,15 +3309,17 @@ class FloatApp(TaskRunner):
                 try:
                     box = picture_rect(prs.slide_width, prs.slide_height, i == 0)
                     pic = slide.shapes.add_picture(images[i][0], int(box[0]), int(box[1]), width=int(box[2]))
+                    if images[i][1]:
+                        sources.append(f"第{i+1}页图片来源：{images[i][1]}")
                     fit_pptx_picture(pic, box)
                 except Exception:
-                    pass  # 放图失败跳过，不中断建页
+                    warnings.append(f"第{i+1}页配图未完成")
         if sources:
             try:
                 last = prs.slides[-1]
                 last.notes_slide.notes_text_frame.text = "\n".join(sources)
             except Exception:
-                pass
+                warnings.append("图片来源未写入备注")
         if self._stop.is_set():
             self.say("助手", "已停下，PPT 未保存。"); return Status.STOPPED
         safe = sanitize_filename(topic, default="未命名汇报")
@@ -3272,10 +3331,9 @@ class FloatApp(TaskRunner):
         self._last_ppt = str(out)
         if self._stop.is_set():
             return Status.STOPPED
-        self.say("助手", ppt_completion(slides, bodies))
-        if wps: subprocess.Popen([wps, str(out)])
-        elif hasattr(os, "startfile"): os.startfile(out)
-        return Status.SUCCESS
+        status = self._report_saved_ppt(slides, bodies, warnings)
+        opened = self._open_saved_ppt(out)
+        return status if opened == Status.SUCCESS else opened
 
 def set_dpi_awareness():
     """创建窗口前设置 DPI 感知并查结果；失败退回旧 API，再失败返回 False。

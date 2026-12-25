@@ -242,14 +242,16 @@ def com_save_as(obj, out, file_format=None):
     raise RuntimeError("保存失败：" + "；".join(errors)[:200])
 
 def com_close_pres(pres):
-    """关掉建了一半/空的演示文稿且不弹保存询问（先标记已保存再 Close）。
-    关不掉就留着窗口，不阻塞回退。"""
+    """只自动关闭确认没有页面的文稿。无法读取页数时保留现场。"""
     if pres is None:
         return
-    try: pres.Saved = True
-    except Exception: pass
-    try: pres.Close()
-    except Exception: pass
+    try:
+        if pres.Slides.Count != 0:
+            return
+        pres.Saved = True
+        pres.Close()
+    except Exception:
+        pass
 
 def com_set_window_maximized(app):
     """窗口最大化多路径：Application.WindowState / ActiveWindow.WindowState，
