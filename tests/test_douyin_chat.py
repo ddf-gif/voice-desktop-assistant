@@ -125,19 +125,56 @@ class OpenChatTests(unittest.TestCase):
         self.assertIs(self.send(), Status.PARTIAL)
         self.pg.press.assert_not_called()
 
-    def test_click_and_recheck_an_unfocused_editor(self):
+    def test_native_focus_and_recheck_an_unfocused_editor(self):
         unfocused = replace(self.empty, focused=False)
-        self.editor.side_effect = [unfocused, unfocused, self.empty, self.matched, self.empty]
+        self.editor.side_effect = [unfocused, unfocused, self.empty, self.empty, self.matched, self.empty]
         self.assertIs(self.send(), Status.SUCCESS)
-        self.pg.click.assert_called_once_with(*self.empty.point)
+        self.pg.click.assert_not_called()
+        self.assertEqual(self.editor.call_args_list[2].kwargs, {"focus_window": 31})
         self.pg.press.assert_called_once_with("enter")
 
-    def test_lost_focus_after_click_never_types(self):
+    def test_lost_focus_after_native_focus_never_types(self):
         self.editor.return_value = replace(self.empty, focused=False)
         self.assertIs(self.send(), Status.FAILED)
-        self.pg.click.assert_called_once()
+        self.pg.click.assert_not_called()
         self.type_text.assert_not_called()
         self.pg.press.assert_not_called()
+
+    def test_relocate_after_window_move_requires_stable_second_read(self):
+        moved = replace(self.empty, point=(940, 610))
+        initial = self.window.return_value
+        active = (31, 2, (-100, -100, 1100, 700))
+        self.window.side_effect = lambda point: initial if point == self.empty.point else active
+        self.editor.side_effect = [self.empty, moved, moved, replace(moved, state="matched"), moved]
+        self.assertIs(self.send(), Status.SUCCESS)
+        self.type_text.assert_called_once_with("你好")
+        self.pg.press.assert_called_once_with("enter")
+        self.pg.click.assert_not_called()
+
+    def test_relocated_editor_cannot_change_contact(self):
+        moved = replace(self.empty, point=(940, 610))
+        initial = self.window.return_value
+        self.window.side_effect = lambda point: initial if point == self.empty.point else (31, 2, (-100, -100, 1100, 700))
+        self.editor.side_effect = [self.empty, moved, replace(moved, state="different")]
+        self.assertIs(self.send(), Status.FAILED)
+        self.type_text.assert_not_called()
+        self.pg.press.assert_not_called()
+
+    def test_wechat_requires_review_and_no_model_body(self):
+        self.enable_direct()
+        self.ui._reviewed_command = True
+        with patch.object(app, "wechat_executable", return_value=Path("Weixin.exe")):
+            self.editor.side_effect = [self.empty, self.empty, self.matched, self.empty]
+            self.assertIs(self.ui.handle("给小明发一条微信消息说你好"), Status.SUCCESS)
+            self.ui.open_app.assert_called_once_with("微信")
+            self.ui.ask_yesno.assert_called_once()
+            self.pg.press.assert_called_once_with("enter")
+            self.editor.side_effect = [None]
+            self.ui.handle("给小明发一条微信消息说测试正文")
+            args, kw = self.ui.brain_loop.call_args
+            self.assertNotIn("测试正文", args[0] + kw["summary"])
+            self.assertEqual(kw["chat"], ("小明", "测试正文"))
+            self.inbox.assert_not_called()
 
     def test_other_app_covers_input(self):
         self.editor.return_value = self.empty

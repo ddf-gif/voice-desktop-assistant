@@ -8,10 +8,29 @@ if __package__:
 else:
     from file_ops import DESKTOP, known_folder_path
 
-_NON_PERSON_TARGETS = {"电脑", "手机", "桌面", "邮箱", "邮件", "微信", "抖音", "平板", "笔记本"}
+_NON_PERSON_TARGETS = {"我", "电脑", "手机", "桌面", "邮箱", "邮件", "微信", "抖音", "平板", "笔记本"}
 _NON_DM_MESSAGES = ("邮件", "邮箱", "文件", "图片", "照片", "红包", "位置", "短信")
-_CHAT_PREFIX = r"(?:(?:打开|开启|启动|在|用)?(?:微信|抖音)(?:客户端|电脑版|桌面版)?(?:里|上|中)?(?:的?私信)?[ ，,、]*)?"
-_MESSAGE_HEADER = r"给([^，,。]{1,30}?)(?:发送|发)(?:一条|条|一个|个)?(?:微信消息|微信|私信|消息)?"
+_CHAT_PREFIX = (
+    r"(?:(?:打开|开启|启动|在|用|通过)?\s*(?P<app>微信|抖音)(?:客户端|电脑版|桌面版)?"
+    r"(?:里|上|中)?(?:的?私信)?[ ，,、]*(?:(?:然后|接着|再|并且|并)[ ，,、]*)?)?")
+_MESSAGE_HEADER = (
+    r"给\s*(?P<name>[^，,。！？；;]{1,30}?)(?:发送|发)\s*(?:一条|条|一个|个)?\s*"
+    r"(?P<channel>企业微信|微\s*信|抖\s*音|Q\s*Q|钉钉|飞书|短信|快手|微博|小红书|支付宝)?\s*(?P<kind>私信|消息)?")
+_MESSAGE = re.compile(_CHAT_PREFIX + _MESSAGE_HEADER + r"[ ，,：:]*(?:(?P<say>说)[ ，,：:]*)?", re.I)
+_REVOKE = re.compile(r"(?:算了|取消(?:发送)?|撤销发送|(?:先|暂时)?(?:别|不要|不用|不准|不许|停止|不)再?发(?:送)?(?:了|出去|这条消息|消息)?)"
+                     r"[吧啊呀啦呢嘛。！？!?，, ]*$")
+
+
+def _message_text(cmd):
+    # 礼貌词只从开头去掉，保留“给我的好友”和正文中的标点、语气词。
+    raw = (cmd or "").strip()
+    while raw.startswith(_CMD_PREFIXES) and not re.match(r"给我[^，,。]{0,29}?发", raw):
+        raw = next(raw[len(p):].lstrip(" ，,") for p in _CMD_PREFIXES if raw.startswith(p))
+    return raw
+
+
+def _looks_like_message(text):
+    return _MESSAGE.search(text) or re.search(r"发(?:送)?(?:一条|条|个)?(?:微信|消息|私信)?给|私信给", text)
 
 
 def _contact(name):
@@ -19,22 +38,9 @@ def _contact(name):
 
 
 def parse_send(cmd):
-    """「给X发个你好 / 给X发条私信说你好 / 在抖音给X发消息：你好」-> (name, msg) 或 None。
-    防误判：「给电脑发个邮件」「给老板发个邮件」是邮件/设备，不是抖音私信，
-    返回 None 交给通用大脑，绝不默认走抖音。"""
-    raw = (cmd or "").strip()
-    if re.search(r"邮件|邮箱|短信", raw):
-        return None
-    cmd = re.sub(r"^在(抖音|微信)(里|上)?", "", raw)
-    m = re.search(_MESSAGE_HEADER + r"[ ，,：:]*(?:说[ ，,：:]*)?(.*)$", cmd, re.S)
-    if not m:
-        return None
-    name, msg = _contact(m[1]), m[2].strip()
-    if name in _NON_PERSON_TARGETS or msg.startswith(_NON_DM_MESSAGES):
-        return None
-    if not msg.strip("。！？!?，,：: ") or msg in ("消息", "私信", "一条消息", "一条私信"):
-        return None
-    return (name, msg) if name and msg else None
+    sent = parse_channel_send(cmd)
+    return sent[1:] if sent else None
+
 
 def parse_topic(cmd):
     cmd = re.sub(r"^(?:用|打开)\s*(?:WPS|PowerPoint|PPT)\s*(?:来)?(?=制作|做|生成|写|设计|新建|创建)", "", cmd, flags=re.I)
@@ -112,17 +118,26 @@ def parse_word_command(cmd):
     return topic
 
 def parse_channel_send(cmd):
-    """带渠道的发消息：-> (渠道, 联系人, 内容)；渠道 微信/抖音；不是返回 None。
-    没写渠道默认抖音（保持旧行为）。"""
-    cmd = (cmd or "").strip()
-    if re.search(r"邮件|邮箱|短信", cmd):
-        return None  # 邮件不走抖音/微信私信路径，交通用大脑
-    channel = "微信" if re.search(r"^(?:(?:打开|开启|启动|在|用)?微信|给.+?发微信)", cmd) else "抖音"
-    cleaned = re.sub(r"^(打开|开启|启动)?(微信|抖音)(里|上|中)?[，,、]?", "", cmd)
-    parsed = parse_send(cleaned)
-    if not parsed:
+    """仅从完整指令头确定渠道。明确指定的渠道不能被默认值或正文覆盖。"""
+    raw = _message_text(cmd)
+    m = _MESSAGE.match(raw)
+    if not m or parse_interrupt(raw):
         return None
-    return (channel, parsed[0], parsed[1])
+    app = m["app"]
+    channel = "".join((m["channel"] or "").split())
+    if app and channel and app != channel:
+        return None
+    channel = channel or app or "抖音"
+    name, msg = _contact(m["name"]), raw[m.end():].strip()
+    if not m["kind"] and not m["say"] and re.match(r"[^，,。]{1,10}(?:消息|私信)(?:说|[：:]|$)", msg):
+        return None
+    if (channel not in ("微信", "抖音") or not name or name in _NON_PERSON_TARGETS
+            or re.search(r"和|以及|还有|或者|、|不要|先别|别给|别$|不$|微信|抖音|QQ", name, re.I)
+            or msg.startswith(_NON_DM_MESSAGES) or not msg.strip("。！？!?，,：: ")
+            or msg in ("消息", "私信", "一条消息", "一条私信")):
+        return None
+    return channel, name, msg
+
 
 # ---------- 指令泛化：说法变体统一归一化，不等用户逐个报案例 ----------
 _CMD_PREFIXES = ("麻烦你", "麻烦", "请你", "请", "帮我", "给我", "你帮我", "你给我", "你", "帮忙")
@@ -176,19 +191,10 @@ _SPLIT_VERBS = "打开|开启|启动|运行|关闭|关掉|退出|删除|删掉|�
 def split_commands(cmd):
     """复合指令拆分：「打开微信，然后关闭QQ」-> 两条；消息里的逗号不拆。"""
     # 消息内容保留原文。先分离指令头，消息后的连接词不能再启动桌面动作。
-    raw = (cmd or "").strip()
-    while raw.startswith(_CMD_PREFIXES) and not re.match(r"给我[^，,。]{1,29}?发", raw):
-        raw = next(raw[len(p):].lstrip(" ，,") for p in _CMD_PREFIXES if raw.startswith(p))
-    message = re.search(_CHAT_PREFIX + _MESSAGE_HEADER, raw)
-    if message:
-        prefix = raw[:message.start()].rstrip(" ，,、")
-        prefix = re.sub(r"(然后|接着|之后|同时|再|并且|并)$", "", prefix)
-        if not prefix or prefix != raw[:message.start()].rstrip() or raw[message.start()-1] in "，,、":
-            tail = raw[message.start():]
-            opened = re.fullmatch(r"(?:打开|开启|启动)(微信|抖音)(?:客户端|电脑版|桌面版)?(?:的?私信)?", prefix.strip(" ，,、"))
-            if opened and tail.startswith("给") and not re.match(r"给.+?发微信", tail):
-                return [opened[1] + tail]
-            return (split_commands(prefix) if prefix else []) + [tail]
+    raw = _message_text(cmd)
+    # 在拆分前拒绝跨平台或不明确的消息，避免拆掉否定词或把正文当成第二条命令。
+    if parse_interrupt(raw) or _looks_like_message(raw):
+        return [raw]
     cmd = normalize_launch_request(raw)
     parts = re.split(r"(?:然后|接着|之后|同时|再(?=" + _SPLIT_VERBS + r")|，(?=" + _SPLIT_VERBS + r")|、(?=" + _SPLIT_VERBS + r")|并且(?=" + _SPLIT_VERBS + r")|并(?=" + _SPLIT_VERBS + r"))", cmd)
     return [normalize_command(x) for x in parts if x and x.strip(" ，,。")]
@@ -292,8 +298,20 @@ def parse_organize_downloads(cmd):
 
 def parse_interrupt(cmd):
     """执行中插话：「停下/别做了」-> stop；「改成打开QQ」-> ('redirect', 新指令)。"""
+    raw = _message_text(cmd)
     cmd = normalize_command(cmd)
-    if re.fullmatch(r"(停下|停|停止|别做了|不要做了|取消|算了|停一下)", cmd):
+    message = _MESSAGE.search(raw)
+    head = raw[:message.end()] if message else raw
+    # 只在正文中查找撤回发送的短语，其他“别迟到”“不要打开微信”仍按原文发送。
+    body = raw[message.end():] if message else ""
+    if (re.match(r"^(?:先|暂时|现在|还是)?(?:别|不要(?!这个了)|不用|不必|不想|不需要|取消发送|停止发送|不给|不发)", head)
+            or re.search(r"(?:^|[，,。；;！!\s]|然后|算了)(?:先|暂时|还是|现在)?"
+                  r"(?:(?:别|不要|不用|不必|停止|不)再?发(?:送)?(?:了|出去|给|这条消息|消息|[，,。；;！!\s]|$)|取消发送|撤销发送)", body)
+            or re.search(r"(?:不要|别|不用|不需要|不许|不准|禁止|无需|不想|不必|不能|不可以|停止|取消)\s*(?:再|去|帮我|替我|马上|直接|先|继续)*"
+                  r"(?:给|发|向|在|用|打开|启动|关闭|退出|删|移除|点击|点|输入|执行|操作|修改|提交|支付|转账|把|动)", head)
+            or _REVOKE.search(raw)):
+        return ("stop", None)
+    if re.fullmatch(r"(停下|停|停止|别做了|不要做了|取消|算了|停一下|等一下|先停一下|先等等)", cmd):
         return ("stop", None)
     m = re.search(r"^(?:改成|换成|改为|不要这个了?)(.+)$", cmd)
     if m and m.group(1).strip():
@@ -371,13 +389,20 @@ class Intent:
 
 def route(command):
     """先识别消息、文件和动作，PPT 关键词本身不触发创建。"""
+    if parse_interrupt(command):
+        return Intent("interrupt", (command,))
     if sent := parse_channel_send(command):
         return Intent("send_message", sent)
-    if re.fullmatch(_CHAT_PREFIX + _MESSAGE_HEADER + r"[ ，,：:。！？!?]*(?:说[ ，,：:。！？!?]*)?", command.strip()):
+    if _looks_like_message(command):
         return Intent("incomplete_message")
     cmd = normalize_launch_request(command)
-    if parse_interrupt(cmd):
-        return Intent("interrupt", (cmd,))
+    # 仅导航按钮和搜索框走本机控件路径，提交、发送、删除不在此列。
+    button = re.fullmatch(r"(?:点击|单击|点一下|点开|点)\s*[「“]?\s*(上一页|下一页|首页|返回|前进|后退|刷新|搜索|查找|消息|设置|帮助)\s*[」”]?(?:按钮)?", cmd)
+    if button:
+        return Intent("native_control", (button[1], False))
+    edit = re.fullmatch(r"(?:点击|单击|点一下|聚焦|选中|点)\s*(搜索框|查找框)", cmd)
+    if edit:
+        return Intent("native_control", (edit[1], True))
     if name := parse_open_file_command(cmd):
         return Intent("open_desktop_file", (name,))
     if name := parse_delete_command(cmd):

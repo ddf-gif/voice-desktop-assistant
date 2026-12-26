@@ -225,7 +225,16 @@ class VisionTests(unittest.TestCase):
         initial = (1, 2, (0, 0, 100, 100))
         for changed in (None, (1, 2, (1, 1, 101, 101)), (3, 4, (0, 0, 100, 100))):
             with self.subTest(changed=changed):
-                self.window.side_effect = [initial, initial, changed]
+                # 同窗口移动会重新截屏。模拟每次模型返回时窗口又发生了移动。
+                calls = 0
+                def moving(point=None):
+                    nonlocal calls
+                    calls += 1
+                    if calls <= 2 or changed is None or changed[:2] != initial[:2]:
+                        return initial if calls <= 2 else changed
+                    offset = calls - 2
+                    return (1, 2, (offset, offset, 100 + offset, 100 + offset))
+                self.window.side_effect = moving
                 self.chat.return_value = self.response(dict(self.click, action="double_click"))
                 self.assertIs(self.ui.brain_loop("浏览内容"), Status.FAILED)
         self.pg.doubleClick.assert_not_called()

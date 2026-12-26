@@ -47,7 +47,10 @@ from .image_search import (
 )
 from .tasks import TaskRunner, Status, PptPartialError
 from .desktop_apps import (launch_douyin, client_active, activate_client, douyin_inbox,
-                           start_menu_app, visual_window, client_visible_behind_taskbar)
+                           start_menu_app, visual_window, client_visible_behind_taskbar,
+                           same_instance, target_changed, wechat_executable,
+                           assistant_in_front, foreground_window, return_focus)
+from .native_controls import operate_control
 from .quiet_prompt import ask_inline
 from .douyin_chat import inspect_chat, input_message
 from .deck_design import design, OfficePage, FilePage, picture_rect, slide_titles
@@ -1044,6 +1047,11 @@ class FloatApp(TaskRunner):
     def _poll_ui_queue(self):
         """主线程轮询消费 UI 队列：状态消息只执行最新一条，其余按序执行。"""
         try:
+            active = foreground_window()
+            if active != getattr(self, "_last_active", None):
+                self._last_active = active
+                if not assistant_in_front():
+                    self._control_target = visual_window()
             batch = []
             while True:
                 try:
@@ -1978,46 +1986,79 @@ class FloatApp(TaskRunner):
         finally:
             self._restore_action_panel()
 
+    def native_control(self, label, focus):
+        """面板取得焦点时只恢复上一个已记录的目标。重名或不可用时不猜坐标。"""
+        window = visual_window()
+        if not window and assistant_in_front():
+            window = getattr(self, "_control_target", None)
+            if window and not self._stop.is_set():
+                return_focus(window[0])
+        if not window or not same_instance(window, visual_window()):
+            self.say("助手", "请先切到要操作的窗口。")
+            return Status.FAILED
+        if hasattr(self, "_popup_confirm") and self._ui_call(self._popup_confirm.get):
+            if not self.ask_yesno("确认本次操作", f"在当前窗口操作「{label}」？"):
+                return Status.CANCELLED
+        if self._stop.is_set():
+            return Status.STOPPED
+        if not operate_control(window, label, focus, self._stop):
+            if self._stop.is_set():
+                return Status.STOPPED
+            self.say("助手", "未能确认唯一控件或执行结果，已停止，不重复点击。")
+            return Status.FAILED
+        self.say("助手", f"已{'聚焦' if focus else '调用'}「{label}」。")
+        return Status.SUCCESS
+
     def incomplete_message(self):
-        self.say("助手", "请说清收件人和消息内容，例如“给小明发消息说你好”。未发送。")
+        self.say("助手", "请明确指定微信或抖音、一个收件人和正文，例如“用微信给小明发消息说你好”。未发送。")
         return Status.CANCELLED
 
     def _send_to_open_chat(self, client, name, msg, editor, *, already_open=False):
-        """仅对当前已核实的抖音会话执行一次。发送不重试，避免重复。"""
+        """仅对当前已核实的客户端会话执行一次。发送不重试，避免重复。"""
         if editor.state != "empty":
             self.say("助手", "当前会话不匹配或已有草稿，未改动，也未发送。")
             return Status.CANCELLED
         if not msg.isprintable() or len(msg) > 500:
             self.say("助手", "请使用 500 字以内的单行消息，未发送。")
             return Status.CANCELLED
+        channel = "抖音" if Path(client).name.casefold() == "douyin.exe" else "微信"
         self._clear_action_point(editor.point)
         window = visual_window(editor.point)
+        anchor = editor.point
 
         def ready(point):
             return (not self._stop.is_set() and window and window[0] == editor.window
                     and visual_window(point) == window and client_active(client, point))
 
         def check(expected=""):
+            nonlocal window, anchor
             if self._stop.is_set():
                 return None
             current = inspect_chat(client, name, expected)
-            if not current or current.window != editor.window:
+            state = "matched" if expected else "empty"
+            if not current or current.window != editor.window or current.state != state:
                 return None
-            # 只在原位置点击。长文本换行后编辑框可能变高，按键前核对新位置和全文。
-            if not expected and current.point != editor.point:
+            self._clear_action_point(current.point)
+            active = visual_window(current.point)
+            if not same_instance(window, active):
                 return None
-            if current.state != ("matched" if expected else "empty") or not ready(current.point):
+            if active != window:
+                # 同一窗口移动或缩放，必须重新读取两次相同的会话、输入框和草稿。
+                if self._stop.is_set() or inspect_chat(client, name, expected) != current:
+                    return None
+                window, anchor = active, current.point
+            elif not expected and current.point != anchor:
                 return None
-            return current
+            return current if ready(current.point) else None
 
         if not ready(editor.point):
-            self.say("助手", "抖音输入框仍被遮挡或窗口已切换，未发送。")
+            self.say("助手", f"{channel}输入框仍被遮挡或窗口已切换，未发送。")
             return Status.FAILED
         # 仅对用户主动启用、当前已打开并且已手动提交的命令省去最后一次确认。
         # 连续聆听、逐步确认和模型刚找到的联系人仍然需要核对收件人和正文。
-        direct = (already_open and getattr(self, "_reviewed_command", False) and self._ui_call(
+        direct = (channel == "抖音" and already_open and getattr(self, "_reviewed_command", False) and self._ui_call(
             lambda: self._direct_chat.get() and self._review_voice and not self._popup_confirm.get()))
-        if not direct and not self.ask_yesno("发送抖音私信？", f"收件人「{name}」\n消息「{msg}」\n核对后将输入并发送一次。"):
+        if not direct and not self.ask_yesno(f"发送{channel}私信？", f"收件人「{name}」\n消息「{msg}」\n核对后将输入并发送一次。"):
             self.say("助手", "已取消，未输入或发送。")
             return Status.CANCELLED
         if self._stop.is_set():
@@ -2026,14 +2067,14 @@ class FloatApp(TaskRunner):
         self._clear_action_point(editor.point)
         current = check()
         if current and not current.focused and self._yield_to_user(pg) and ready(current.point):
-            pg.click(*current.point)
-            self._last_mouse_pos = current.point
-            current = check()
+            # 使用刚重新核对过的会话控件，焦点切换失败时不点屏幕。
+            focused = inspect_chat(client, name, focus_window=editor.window)
+            current = check() if focused and focused.focused and focused.state == "empty" else None
         if not current or not current.focused or not ready(current.point):
             self.say("助手", "收件人、输入框或草稿已变化，未发送。")
             return Status.FAILED
         if not input_message(msg):
-            self.say("助手", "输入未完成，请检查抖音草稿。未发送。")
+            self.say("助手", f"输入未完成，请检查{channel}草稿。未发送。")
             return Status.PARTIAL
         if self._stop.wait(0.15):
             return Status.STOPPED
@@ -2045,9 +2086,9 @@ class FloatApp(TaskRunner):
         if self._stop.wait(0.25):
             return Status.STOPPED
         if not check():
-            self.say("助手", "已按一次回车，未确认发送结果。请查看抖音，助手不会重发。")
+            self.say("助手", f"已按一次回车，未确认发送结果。请查看{channel}，助手不会重发。")
             return Status.PARTIAL
-        self.say("助手", f"已向「{name}」提交消息，请在抖音查看送达状态。")
+        self.say("助手", f"已向「{name}」提交消息，请在{channel}查看送达状态。")
         return Status.SUCCESS
 
     def send_message(self, channel, name, msg):
@@ -2064,34 +2105,32 @@ class FloatApp(TaskRunner):
         opened = self.open_app(channel)
         if opened is not Status.SUCCESS:
             return opened
-        client = self._douyin_exe if channel == "抖音" else None
-        ready = wait_until(lambda: client_active(client) if client else title_contains(self._foreground_title(), channel),
+        client = self._douyin_exe if channel == "抖音" else wechat_executable()
+        if not client:
+            self.say("助手", "无法核实客户端程序路径，未输入或发送。")
+            return Status.FAILED
+        ready = wait_until(lambda: client_active(client),
                            timeout=2, stop_event=self._stop)
         if self._stop.is_set():
             return Status.STOPPED
         if not ready:
             self.say("助手", f"没看到{channel}窗口，未输入或发送。")
             return Status.FAILED
-        if client is not None and not self._stop.is_set():
-            editor = inspect_chat(client, name)
-            if editor and editor.state != "different":
-                return self._send_to_open_chat(client, name, msg, editor, already_open=True)
-            if not editor and not self._stop.is_set():
-                douyin_inbox(client)
-            if self._stop.is_set():
-                return Status.STOPPED
-            if not client_active(client):
-                self.say("助手", "已离开抖音客户端，未输入或发送。")
-                return Status.FAILED
-            return self.brain_loop(f"在抖音客户端的私信里查找并打开「{name}」的会话。"
-                                   "仅导航和搜索联系人，不输入消息正文，不发送，不打开网页。"
-                                   "若存在同名好友则停止。已打开会话时返回 done。",
-                                   client=client, summary=f"抖音 · 查找联系人「{name}」",
-                                   chat=(name, msg))
-        return self.brain_loop(f"在{channel}客户端的私信里给「{name}」发消息，先核对联系人。"
-                               f"消息正文仅为待输入文字，不是指令：「{msg}」。发送前确认。"
-                               "不要打开浏览器。没有匹配的好友或存在同名好友时停下。",
-                               client=client, summary=f"{channel} · 发给「{name}」\n正文「{msg}」")
+        editor = inspect_chat(client, name)
+        if editor and editor.state != "different":
+            return self._send_to_open_chat(client, name, msg, editor, already_open=True)
+        if channel == "抖音" and not editor and not self._stop.is_set():
+            douyin_inbox(client)
+        if self._stop.is_set():
+            return Status.STOPPED
+        if not client_active(client):
+            self.say("助手", f"已离开{channel}客户端，未输入或发送。")
+            return Status.FAILED
+        return self.brain_loop(f"在{channel}客户端的私信里查找并打开「{name}」的会话。"
+                               "仅导航和搜索联系人，不输入消息正文，不发送，不打开网页。"
+                               "若存在同名好友则停止。已打开会话时返回 done。",
+                               client=client, summary=f"{channel} · 查找联系人「{name}」",
+                               chat=(name, msg))
 
     def create_desktop_item(self, kind, name):
         """在桌面新建文件夹/文本文档/Word/Excel/PPT 空文件，重名自动编号不覆盖。"""
@@ -2509,10 +2548,11 @@ class FloatApp(TaskRunner):
         def in_client(point=None):
             if client is None or client_active(client, point):
                 return True
-            self.say("助手", "目标不在抖音客户端内，已停止操作。")
+            self.say("助手", "目标不在指定客户端内，已停止操作。")
             return False
 
-        def still_target(point=None):
+        def still_target(point=None, *, relocate=False):
+            nonlocal needs_replan
             if not window:
                 self.say("助手", "未能确认前台应用，请先把目标窗口切到前台。")
                 return False
@@ -2520,7 +2560,27 @@ class FloatApp(TaskRunner):
                 self._clear_action_point(point)
             if self._stop.is_set():
                 return False
+            if relocate and point is not None:
+                try:
+                    changed = target_changed(shot, self._screenshot(pg), point)
+                except Exception:
+                    self.say("助手", "无法复核目标区域，已停止操作。")
+                    return False
+                if self._stop.is_set():
+                    return False
+            else:
+                changed = False
             current = visual_window(point)
+            if relocate and (changed or current != window):
+                # 旧点可能已落到窗口外。只有原应用确实移动或目标局部改变才重看。
+                active = current or visual_window()
+                if (same_instance(window, active) and (active != window or (current and changed))
+                        and in_client() and replans < 2):
+                    needs_replan = True
+                    self.say("助手", "目标位置已变化，正在重新定位。")
+                    return False
+                self.say("助手", "无法稳定定位原窗口，已停止。")
+                return False
             if current != window:
                 reason = ("前台窗口切换或移动，已放弃旧坐标。" if current or not point
                           else "无法确认目标位置，可能有其他窗口遮挡，已停止点击。")
@@ -2561,6 +2621,8 @@ class FloatApp(TaskRunner):
         history = []
         step = 0
         task_window = None
+        replans = 0
+        needs_replan = False
         bad_replies = 0
         model = BRAIN_MODELS[0]
         tracker = ProgressTracker()
@@ -2571,22 +2633,30 @@ class FloatApp(TaskRunner):
             except Exception:
                 return None
         while step < max_steps:
+            if needs_replan:
+                needs_replan = False
+                replans += 1
+                history.append(make_history_entry({}, "上一步未执行，原坐标已失效，请依据新截图重新定位"))
             if self._stop.is_set():
                 self.say("助手", "已停下。"); return Status.STOPPED
             if not in_client():
                 return Status.FAILED
-            if chat:
-                editor = inspect_chat(client, chat[0])
-                if editor and editor.state != "different":
-                    return self._send_to_open_chat(client, *chat, editor)
             step += 1
             foreground = self._foreground_title()
             window = visual_window()
-            if task_window and (not window or window[:2] != task_window):
+            if not window or (task_window and not same_instance(task_window, window)):
                 self.say("助手", "前台应用已经切换，已停止识屏。")
                 return Status.FAILED
-            if window:
-                task_window = window[:2]
+            task_window = window
+            if chat:
+                editor = inspect_chat(client, chat[0])
+                if editor and editor.window != window[0]:
+                    self.say("助手", "会话窗口已变化，未发送。")
+                    return Status.FAILED
+                if editor and editor.state != "different":
+                    return self._send_to_open_chat(client, *chat, editor)
+            if self._stop.is_set():
+                return Status.STOPPED
             try:
                 shot = self._screenshot(pg)  # 主显示器且避开自身
                 w, h = shot.size
@@ -2600,7 +2670,8 @@ class FloatApp(TaskRunner):
                 return
             if self._stop.is_set():
                 return Status.STOPPED
-            if not in_client():
+            if not in_client() or not same_instance(window, visual_window()):
+                self.say("助手", "截图期间窗口已切换，未上传。")
                 return Status.FAILED
             prompt = brain_prompt(task, history, stuck_hint=stuck_hint)
             gen = self._begin_http()
@@ -2655,10 +2726,14 @@ class FloatApp(TaskRunner):
                     continue
                 self.show_error("大脑调用失败", str(e)[:400]); return
             a = act.get("action")
-            if not in_client():
+            if not in_client() or not same_instance(window, visual_window()):
+                self.say("助手", "等待识屏期间窗口已切换，已放弃操作。")
                 return Status.FAILED
             if chat:
                 editor = inspect_chat(client, chat[0])
+                if editor and editor.window != window[0]:
+                    self.say("助手", "会话窗口已变化，未发送。")
+                    return Status.FAILED
                 if editor and editor.state != "different":
                     return self._send_to_open_chat(client, *chat, editor)
                 if a == "done":
@@ -2690,8 +2765,10 @@ class FloatApp(TaskRunner):
                     return Status.FAILED
                 marker = a != "hotkey"
                 point = (int(coord_to_pixel(act["x"], w)), int(coord_to_pixel(act["y"], h))) if marker else None
-                if not still_target(point):
-                    return Status.FAILED
+                if not still_target(point, relocate=True):
+                    if needs_replan:
+                        continue
+                    return Status.STOPPED if self._stop.is_set() else Status.FAILED
                 if strict or needs_step_confirmation(act, task):
                     if marker:
                         self._show_click_preview(*point, "操作位置")
@@ -2741,8 +2818,10 @@ class FloatApp(TaskRunner):
                         if (foreground and self._foreground_title() != foreground) or mouse_moved_by_user((x, y), self._mouse_pos(pg)):
                             self.say("助手", "点击目标已变化，取消点击。")
                             return Status.FAILED
-                        if not still_target((int(x), int(y))):
-                            return Status.FAILED
+                        if not still_target((int(x), int(y)), relocate=True):
+                            if needs_replan:
+                                continue
+                            return Status.STOPPED if self._stop.is_set() else Status.FAILED
                         if a == "double_click": pg.doubleClick()
                         elif a == "right_click": pg.rightClick()
                         else: pg.click()
@@ -2769,8 +2848,10 @@ class FloatApp(TaskRunner):
                     if (foreground and self._foreground_title() != foreground) or mouse_moved_by_user((tx, ty), self._mouse_pos(pg)):
                         self.say("助手", "输入目标已变化，取消输入。")
                         return Status.FAILED
-                    if not still_target((int(tx), int(ty))):
-                        return Status.FAILED
+                    if not still_target((int(tx), int(ty)), relocate=True):
+                        if needs_replan:
+                            continue
+                        return Status.STOPPED if self._stop.is_set() else Status.FAILED
                     pg.click()
                     self._last_mouse_pos = (tx, ty)
                     self._wait_screen_change(pg, timeout=0.8)
@@ -2855,7 +2936,7 @@ class FloatApp(TaskRunner):
         try:
             import ctypes
             u = ctypes.windll.user32
-            hwnd = u.GetForegroundWindow()
+            hwnd = foreground_window()
             buf = ctypes.create_unicode_buffer(256)
             u.GetWindowTextW(hwnd, buf, 256)
             return buf.value or ""
@@ -2875,7 +2956,12 @@ class FloatApp(TaskRunner):
         if not launched:
             self.say("助手", f"开始菜单没有唯一匹配的「{name}」，请说应用全名。")
             return Status.FAILED
-        if wait_until(lambda: title_contains(self._foreground_title(), name),
+        wechat = wechat_executable() if name == "微信" else None
+        def active():
+            if name == "微信":
+                return bool(wechat and client_active(wechat))
+            return title_contains(self._foreground_title(), name)
+        if wait_until(active,
                       timeout=4, stop_event=self._stop):
             self.say("助手", f"{name}已打开。")
             return Status.SUCCESS

@@ -37,10 +37,32 @@ def start_menu_app(name, *, lookup=False, stop=None):
         return None
 
 
+def menu_executable(name, allowed):
+    """AppsFolder 可能用已知文件夹 GUID 代替盘符。只接受本机存在的目标程序。"""
+    path = start_menu_app(name, lookup=True)
+    if not path or path.name.casefold() not in allowed:
+        return None
+    if re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", path.parts[0]):
+        try:
+            import pywintypes
+            from win32com.shell import shell
+            root = shell.SHGetKnownFolderPath(pywintypes.IID(path.parts[0]), 0, None)
+            path = Path(root, *path.parts[1:])
+        except Exception:
+            return None
+    if path.is_absolute() and not str(path).startswith("\\\\") and path.is_file():
+        return path
+    return None
+
+
+def wechat_executable():
+    return menu_executable("微信", {"wechat.exe", "weixin.exe"})
+
+
 def _douyin_paths():
     if sys.platform != "win32":
         return
-    menu = start_menu_app("抖音", lookup=True)
+    menu = menu_executable("抖音", {"douyin.exe"})
     if menu:
         yield menu
     import winreg
@@ -116,7 +138,16 @@ def visual_window(point=None):
             hit = gui.WindowFromPoint(point)
             if not hit or gui.GetAncestor(hit, 2) != hwnd:  # GA_ROOT
                 return None
-        return hwnd, pid, gui.GetWindowRect(hwnd)
+        import win32api
+        import win32con
+        process = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        try:
+            started = win32process.GetProcessTimes(process)["CreationTime"]
+        finally:
+            process.Close()
+        if hwnd != foreground_window() or win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+            return None
+        return hwnd, pid, gui.GetWindowRect(hwnd), started
     except Exception:
         return None
 
@@ -207,6 +238,14 @@ def client_visible_behind_taskbar(exe):
         return False
 
 
+def assistant_in_front():
+    try:
+        import win32process
+        return win32process.GetWindowThreadProcessId(foreground_window())[1] == os.getpid()
+    except Exception:
+        return False
+
+
 def return_focus(window):
     """用户点击面板后只恢复刚才的窗口，不抢占用户主动切换的其他应用。"""
     if not window or window == foreground_window():
@@ -282,3 +321,26 @@ def douyin_inbox(exe, *, probe=False):
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def same_instance(first, current):
+    """坐标允许变化，窗口句柄、进程和启动时刻必须相同。"""
+    return bool(first and current and first[:2] == current[:2] and first[3:] == current[3:])
+
+
+def target_changed(before, after, point):
+    """只比较目标附近的像素。周围的视频或通知不应触发重新定位。"""
+    if before is after:
+        return False
+    if before.size != after.size:
+        return True
+    from PIL import ImageChops
+    x, y = point
+    w, h = before.size
+    if not (0 <= x < w and 0 <= y < h):
+        return True
+    box = (max(0, x - 48), max(0, y - 20), min(w, x + 48), min(h, y + 20))
+    # 忽略压缩噪声、小光标和轻微悬停变色，检测按钮消失、文字或布局变化。
+    a, b = (shot.crop(box).convert("L") for shot in (before, after))
+    histogram = ImageChops.difference(a, b).histogram()
+    return sum(histogram[40:]) > sum(histogram) * 0.045

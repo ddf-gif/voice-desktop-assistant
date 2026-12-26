@@ -1,4 +1,4 @@
-"""只读检查抖音客户端当前会话。不读取聊天历史，不按联系人列表中的名字猜会话。"""
+"""通过原生控件核对当前会话。不读取聊天历史，不按联系人列表中的名字猜会话。"""
 from dataclasses import dataclass
 import json
 import os
@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 from .desktop_apps import client_active, foreground_window
+from .native_controls import _FOREGROUND
 
 
 @dataclass(frozen=True)
@@ -18,7 +19,7 @@ class ChatEditor:
 
 # 仅检查同一私信面板中的标题和编辑控件。参数经标准输入传递，不拼入脚本。
 # 返回状态和坐标，不返回联系人或编辑器中的实际文字。
-_READ_EDITOR = r"""
+_ROOT = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $request = [Console]::ReadLine() | ConvertFrom-Json
@@ -32,6 +33,10 @@ function Find-ChatControl($parent, $class) {
         if (!$node.Current.IsOffscreen -and $node.Current.ProcessId -eq $root.Current.ProcessId) { $node }
     }
 }
+"""
+
+
+_DOUYIN = r"""
 $headers = @(Find-ChatControl $root 'StackLayoutStackChatHeaderuser')
 if ($headers.Count -ne 1) { exit 1 }
 $header = $headers[0]
@@ -62,20 +67,67 @@ if ($matchesInHeader.Count -eq 1 -and !$matchesInHeader[0].Current.IsOffscreen -
         $state = 'matched'
     }
 }
+"""
+
+
+# 微信的 UIA 支持因版本而异。仅接受专用聊天编辑器且其可访问名称与联系人完全相同。
+# 普通 Edit、搜索结果、标题文字均不能代替此证据。
+_WECHAT = r"""
+$editors = @(Find-ChatControl $root 'mmui::ChatInputField')
+if ($editors.Count -ne 1) { exit 1 }
+$editor = $editors[0]
+$props = $editor.Current
+$box = $props.BoundingRectangle
+if (!$props.IsKeyboardFocusable -or !$props.IsEnabled -or $props.IsPassword -or
+    $box.Width -le 0 -or $box.Height -le 0) { exit 1 }
+$state = 'different'
+if ([string]::Equals($props.Name, [string]$request.contact, [System.StringComparison]::Ordinal)) {
+    $value = $null
+    if ($editor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
+        if ($value.Current.IsReadOnly) { exit 1 }
+        $text = $value.Current.Value
+    } else {
+        $pattern = $editor.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+        $text = $pattern.DocumentRange.GetText(1024).TrimEnd([char[]]@(10,13))
+    }
+    $state = 'draft'
+    if ($null -eq $text) { exit 1 }
+    if ($text.Length -eq 0) { $state = 'empty' }
+    elseif ($request.expected -and [string]::Equals($text, [string]$request.expected,
+              [System.StringComparison]::Ordinal)) { $state = 'matched' }
+}
+"""
+
+
+_RESULT = r"""
+if ($request.focus -and $state -eq 'empty') {
+    if ($root.Current.NativeWindowHandle -ne $request.window -or
+        [Desktop.Active]::GetForegroundWindow().ToInt64() -ne $request.window) { exit 1 }
+    $editor.SetFocus()
+    $props = $editor.Current
+}
 @{x=[int]($box.Left+$box.Width/2); y=[int]($box.Top+$box.Height/2);
   state=$state; focused=$props.HasKeyboardFocus} | ConvertTo-Json -Compress
 """
 
 
-def inspect_chat(exe, contact, expected=""):
+def inspect_chat(exe, contact, expected="", *, focus_window=None):
     """没有唯一的会话标题和编辑框时返回 None。"""
     hwnd = foreground_window()
     if not hwnd or not client_active(exe) or hwnd != foreground_window():
         return None
     try:
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        args = json.dumps(dict(window=hwnd, contact=contact, expected=expected), ensure_ascii=True)
-        result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", _READ_EDITOR],
+        data = dict(window=hwnd, contact=contact, expected=expected)
+        wechat = Path(exe).name.casefold() in ("wechat.exe", "weixin.exe")
+        script = _ROOT + (_WECHAT if wechat else _DOUYIN) + _RESULT
+        if focus_window is not None:
+            if hwnd != focus_window:
+                return None
+            data["focus"] = True
+            script = _FOREGROUND + script
+        args = json.dumps(data, ensure_ascii=True)
+        result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
                                 input=args.encode("ascii") + b"\n", timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         if result.returncode or not client_active(exe) or hwnd != foreground_window():
