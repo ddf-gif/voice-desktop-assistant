@@ -7,15 +7,17 @@ Skydive 式体验：说话/打字下指令，窗口里实时显示执行步骤�
 import os, re, subprocess, sys, threading, time, webbrowser
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, scrolledtext
+from tkinter import scrolledtext
 
 if __package__:
     from .file_ops import DESKTOP, sanitize_filename, unique_path
     from .commands import split_commands, route
+    from .desktop_apps import launch_douyin
 else:
     from file_ops import DESKTOP, sanitize_filename, unique_path
     from commands import split_commands, route
-APPS = {"抖音": "https://www.douyin.com", "微信": "WeChat", "记事本": "notepad",
+    from desktop_apps import launch_douyin
+APPS = {"抖音": "douyin.exe", "抖音网页版": "https://www.douyin.com", "微信": "WeChat", "记事本": "notepad",
         "计算器": "calc", "WPS": "wps", "PowerPoint": "powerpnt"}
 
 def find_wps():
@@ -104,17 +106,7 @@ class App:
             channel, name, msg = intent.args
             self.say("助手", f"{channel}草稿，收件人{name}，内容「{msg}」。未发送。")
             if channel == "抖音":
-                done = threading.Event()
-                answer = []
-                def ask():
-                    try:
-                        answer.append(messagebox.askyesno("打开抖音", "只打开网页，不发送消息。继续吗？", default="no"))
-                    finally:
-                        done.set()
-                self.root.after(0, ask)
-                done.wait()
-                if answer and answer[0]:
-                    webbrowser.open("https://www.douyin.com")
+                self.open_app(channel)
             return False
         if intent.action == "open_app":
             return self.open_app(*intent.args)
@@ -126,7 +118,8 @@ class App:
         if target is None:
             self.say("助手", f"还不支持打开「{name}」。目前支持：{'、'.join(APPS)}。"); return
         self.step(f"打开{name}…")
-        if target.startswith("http"): webbrowser.open(target)
+        if name == "抖音": launch_douyin()
+        elif target.startswith("http"): webbrowser.open(target)
         elif name == "WPS" and find_wps(): subprocess.Popen([find_wps()])
         else: subprocess.Popen([target], shell=False)
         self.say("助手", f"已请求打开{name}。")

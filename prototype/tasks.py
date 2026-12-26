@@ -59,12 +59,12 @@ class TaskRunner:
             self._running = True
             return "started"
 
-    def _launch(self, cmd):
+    def _launch(self, cmd, *, reviewed=False):
         """started 后必须起线程；起线程失败释放 _running 并尝试跑下一条，
         绝不卡死在 _running=True。返回是否成功启动。"""
         self._ensure_concurrency()
         try:
-            threading.Thread(target=self._run_claimed, args=(cmd,),
+            threading.Thread(target=self._run_claimed, args=(cmd,), kwargs={"reviewed": reviewed},
                              daemon=True).start()
             return True
         except Exception:
@@ -122,13 +122,15 @@ class TaskRunner:
                 return result if isinstance(result, Status) else Status.FAILED
         return Status.SUCCESS
 
-    def _run_claimed(self, cmd):
+    def _run_claimed(self, cmd, *, reviewed=False):
         """从占位到释放只有一个消费者。换代和清除停止标志必须在同一把锁内。"""
         self._ensure_concurrency()
         first = None
         while True:
             result = Status.FAILED
             try:
+                # 手动提交的状态仅属于本条指令，绝不能传给队列中的下一条。
+                self._reviewed_command = reviewed
                 result = self._execute(cmd)
                 if result is Status.SUCCESS:
                     self.speak("做完了。")
@@ -148,6 +150,7 @@ class TaskRunner:
                     except Exception:
                         pass
             finally:
+                self._reviewed_command = reviewed = False
                 with self._run_lock:
                     cmd = None
                     now = time.monotonic()

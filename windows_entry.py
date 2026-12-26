@@ -37,6 +37,8 @@ def main():
     if "--local" in sys.argv:
         os.environ["VOICE_ASSISTANT_LOCAL_ONLY"] = "1"
     from prototype import assistant_float as app
+    if "--diagnose" not in sys.argv and "--voice-check" not in sys.argv:
+        return app.run_desktop()
     app.set_dpi_awareness()
     root = app.tk.Tk()
     if "--diagnose" in sys.argv:
@@ -46,11 +48,8 @@ def main():
         finally:
             root.destroy()
         return
-    if "--voice-check" in sys.argv:
-        from prototype.voice_check import CheckWindow
-        CheckWindow(root)
-    else:
-        app.FloatApp(root)
+    from prototype.voice_check import CheckWindow
+    CheckWindow(root)
     root.mainloop()
 
 

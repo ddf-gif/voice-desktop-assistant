@@ -311,45 +311,25 @@ def run_checks(api):
     check("PPT内容-回退模型出内容", _bodies, {"背景介绍": "第一行\n第二行"})
     check("PPT内容-模型顺序回退", [b["model"] for b in _seen_bodies], api.BRAIN_MODELS)
     check("PPT内容-关思考", [b["enable_thinking"] for b in _seen_bodies], [False, False])
-    # open_app：微信硬排除走搜索；焦点没确认绝不粘贴回车，Esc 重试后回退大脑
-    check("打开-微信走搜索不直启", api.known_app_key("微信"), None)
+    # 启动软件在本地匹配系统目录，禁用屏幕猜图标和按位置粘贴。
+    check("打开-微信按名匹配", api.known_app_key("微信"), None)
     check("打开-企业微信不误启", api.known_app_key("企业微信"), None)
     check("打开-抖音直启", api.known_app_key("抖音"), "抖音")
-    check("焦点-空标题不确认", api.is_search_focus_title(""), False)
-    check("焦点-文件夹不确认", api.is_search_focus_title("下载"), False)
-    check("焦点-搜索界面确认", api.is_search_focus_title("搜索"), True)
-    class _FakePG:
-        def __init__(self): self.calls = []
-        def hotkey(self, *keys): self.calls.append(("hotkey", keys))
-        def press(self, key): self.calls.append(("press", key))
-    def _fake_open_app(titles):
-        app = api.FloatApp.__new__(api.FloatApp)
-        pg, said, brain, clip = _FakePG(), [], [], []
-        app.hands = lambda: pg
-        app.say = lambda who, msg: said.append(msg)
-        app.set_clipboard = lambda text: clip.append(text)
-        app.brain_loop = lambda task: brain.append(task)
-        _titles = list(titles)
-        app._foreground_title = lambda: _titles.pop(0) if len(_titles) > 1 else _titles[0]
-        _old_sleep = time.sleep
-        time.sleep = lambda *a: None
-        try:
-            app.open_app("酷狗音乐")
-        finally:
-            time.sleep = _old_sleep
-        return pg, said, brain, clip
-    _pg, _said, _brain, _clip = _fake_open_app(["下载"])
-    check("打开-焦点失败不粘贴不回车",
-          ("hotkey", ("ctrl", "v")) not in _pg.calls and ("press", "enter") not in _pg.calls
-          and not _clip, True)
-    check("打开-焦点不明不发送Esc", _pg.calls.count(("press", "esc")), 0)
-    check("打开-焦点失败回退大脑并提示",
-          _brain == ["打开酷狗音乐"] and any("没确认到搜索界面" in m for m in _said), True)
-    _pg2, _said2, _brain2, _clip2 = _fake_open_app(["搜索", "搜索", "搜索", "酷狗音乐"])
-    check("打开-焦点确认才粘贴回车",
-          ("hotkey", ("ctrl", "v")) in _pg2.calls and ("press", "enter") in _pg2.calls
-          and _clip2 == ["酷狗音乐"] and not _brain2, True)
-
+    for _command in ("重新打开抖音", "我已经关闭抖音了，重新打开抖音", "去开始菜单搜索抖音并打开"):
+        _parts = [api.route(part) for part in api.split_commands(_command)]
+        check("打开-" + _command, [(part.action, part.args) for part in _parts],
+              [("open_app", ("抖音",))])
+    from unittest.mock import Mock, patch
+    _menu_app = api.FloatApp.__new__(api.FloatApp)
+    _menu_app.say = Mock()
+    _menu_app.hands = _menu_app.set_clipboard = _menu_app.brain_loop = Mock()
+    _menu_app._foreground_title = lambda: "酷狗音乐"
+    with patch.object(api, "start_menu_app", return_value=None) as _menu:
+        check("打开-菜单无匹配即停止", _menu_app.open_app("酷狗音乐"), api.Status.FAILED)
+        check("打开-开始菜单按名称查找", _menu.call_args.args, ("酷狗音乐",))
+        _menu.return_value = True
+        check("打开-菜单匹配成功", _menu_app.open_app("酷狗音乐"), api.Status.SUCCESS)
+        check("打开-不点图标不粘贴不调用视觉", _menu_app.hands.called, False)
 
     # ---- 第二批：安全与并发回归 ----
     # 1 安全确认单次授权 / 风险判定
@@ -491,8 +471,9 @@ def run_checks(api):
           (664, 394))
     check("悬浮球-钳回虚拟屏", api.clamp_orb_geometry(-3000, 5000, (-1920, 0, 3840, 1080)),
           (-1920, 996))
-    check("面板-toggle用钳制", "clamp_panel_geometry" in _inspect.getsource(api.FloatApp.toggle)
-          and "_virtual_bounds" in _inspect.getsource(api.FloatApp.toggle), True)
+    _expand = _inspect.getsource(api.FloatApp._expand_panel)
+    check("面板-展开用钳制", "_expand_panel" in _inspect.getsource(api.FloatApp.toggle)
+          and "clamp_panel_geometry" in _expand and "_virtual_bounds" in _expand, True)
     # 4 截图避开自身 + 5 分辨率/质量
     check("截图-分辨率与质量", (api.SCREENSHOT_MAX, api.SCREENSHOT_JPEG_QUALITY), (1600, 82))
     _shot_app = api.FloatApp.__new__(api.FloatApp)
@@ -612,8 +593,8 @@ def run_checks(api):
     _spoken = []
     _confirm_app.speak = lambda text: _spoken.append(text)
     _confirm_app._ui_call = lambda fn, timeout=None: True
-    check("播报-确认询问先播", (_confirm_app.ask_yesno("确认", "要发送吗？"),
-          any("需要确认" in s for s in _spoken)), (True, True))
+    check("播报-操作确认不朗读", (_confirm_app.ask_yesno("确认", "要发送吗？"),
+          _spoken.copy()), (True, []))
     _spoken.clear()
     _confirm_app.show_error("出错标题", "原因")
     check("播报-报错先播", any("出错了" in s for s in _spoken), True)

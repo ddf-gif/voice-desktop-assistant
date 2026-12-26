@@ -60,6 +60,31 @@ def is_send_task(task):
 def is_risky_reason(text):
     return any(k in (text or "") for k in _RISKY_WORDS)
 
+
+def launch_via_screen(act):
+    """启动程序只能经过本地应用目录，不能向“运行”粘贴路径或模拟系统键。"""
+    if act.get("action") == "hotkey":
+        return any(key.startswith("win") for key in normalize_keys(act.get("keys")))
+    if act.get("action") == "type":
+        return bool(re.search(r"(?i)(?:[a-z]:[\\/]|\\\\|\.exe\b|\.bat\b|\.cmd\b|\.ps1\b|shell:)", act.get("text", "")))
+    return False
+
+
+def needs_step_confirmation(act, task):
+    """在本次识屏授权范围内自动导航，保留会提交内容或改变数据的决定。"""
+    if act.get("action") == "hotkey":
+        return normalize_keys(act.get("keys")) not in (
+            ["ctrl", "f"], ["tab"], ["shift", "tab"], ["left"], ["right"],
+            ["up"], ["down"], ["pageup"], ["pagedown"], ["home"], ["end"], ["esc"])
+    if is_risky_reason(act.get("reason")) or is_risky_action(act, task):
+        return True
+    if act.get("action") == "type":
+        # 仅自动输入用户亲自提供的单行内容。
+        text = act.get("text", "")
+        return not text or text not in task or not text.isprintable()
+    return False
+
+
 def is_enter_hotkey(keys):
     """keys 规范化后含 enter 即回车类（含 ctrl+enter，不能绕过确认）。"""
     return "enter" in normalize_keys(keys)
@@ -109,7 +134,7 @@ def coord_to_pixel(v, size):
     return min(v, size - 1) if v <= size * 1.05 else None
 
 
-def action_prompt(task, act, width, height, foreground):
+def action_prompt(task, act, width, height, foreground, *, summary=None):
     """只显示本次具体动作。无效坐标或不完整的输入不能申请授权。"""
     if len(task) > 600:
         raise ValueError("任务过长，请拆分")
@@ -130,8 +155,8 @@ def action_prompt(task, act, width, height, foreground):
                 raise ValueError("请一次输入 1 至 500 字")
         x = int(coord_to_pixel(act["x"], width))
         y = int(coord_to_pixel(act["y"], height))
-        target = f"主屏像素位置 ({x}, {y})\n"
+        target = f" · 主屏 ({x}, {y})"
     else:
         raise ValueError("无法确认未知动作")
-    warning = "此操作可能发送、删除或提交内容。\n" if is_risky_action(act, task) else ""
-    return f"{warning}当前窗口：{foreground or '未识别'}\n{target}{confirm_text('', task, act)}"
+    warning = "可能发送、删除或提交内容，请核对。\n" if is_risky_action(act, task) else ""
+    return f"{_action_desc(act)}{target} · {foreground or '未知窗口'}\n{warning}{summary or task}"

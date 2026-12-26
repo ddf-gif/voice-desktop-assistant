@@ -18,9 +18,11 @@ import sys
 if __package__:
     from . import file_ops as files
     from .commands import parse_organize_downloads
+    from .desktop_apps import launch_douyin
 else:
     import file_ops as files
     from commands import parse_organize_downloads
+    from desktop_apps import launch_douyin
 
 DESKTOP = files.DESKTOP
 DOWNLOADS = files.DOWNLOADS
@@ -71,7 +73,8 @@ def organize_downloads():
     print(f"移动成功 {len(moved)} 项，失败 {len(failures)} 项。")
 
 
-APPS = {"抖音": "https://www.douyin.com", "微信": "WeChat", "记事本": "notepad", "计算器": "calc"}
+APPS = {"抖音": "douyin.exe", "抖音网页版": "https://www.douyin.com",
+        "微信": "WeChat", "记事本": "notepad", "计算器": "calc"}
 
 def open_app(name):
     # 安全层：只打开白名单里的软件/网站，语音听错也不会乱执行命令
@@ -79,7 +82,13 @@ def open_app(name):
     if target is None:
         print(f"还不支持打开「{name}」。目前支持：{'、'.join(APPS)}。")
         return
-    if target.startswith("http"):
+    if target == "douyin.exe":
+        try:
+            launch_douyin()
+        except OSError:
+            print("未能启动抖音客户端，请检查安装位置。")
+            return
+    elif target.startswith("http"):
         webbrowser.open(target)
     else:
         subprocess.Popen([target], shell=False)
@@ -121,7 +130,7 @@ def self_test():
     assert safe_filename('北京/旅游:指南?') == "北京旅游指南"
     assert safe_filename("") == "未命名汇报"
     assert files.desktop_target("../秘密.txt") is None
-    assert APPS["抖音"].startswith("https://")
+    assert APPS["抖音"] == "douyin.exe" and APPS["抖音网页版"].startswith("https://")
     assert ".pptx" in CATEGORIES["文档"]
     print("自检通过：文件名清理、白名单、分类规则都正常（没有动你的任何文件）。")
 

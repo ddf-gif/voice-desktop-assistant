@@ -156,10 +156,10 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(ui._is_running())
 
     def test_stop_during_app_search(self):
-        self.ui._foreground_title.return_value = "搜索"
         pg = self.ui.hands.return_value
-        pg.hotkey.side_effect = lambda *keys: self.ui.stop()
-        self.assertIs(self.ui.run("打开微信"), Status.STOPPED)
+        with patch.object(app, "start_menu_app", side_effect=lambda *a, **k: self.ui.stop()):
+            self.assertIs(self.ui.run("打开微信"), Status.STOPPED)
+        self.ui.hands.assert_not_called()
         self.ui.set_clipboard.assert_not_called()
         pg.press.assert_not_called()
 
@@ -177,6 +177,7 @@ class VisionTests(unittest.TestCase):
 
     def setUp(self):
         self.ui = fake_app()
+        self.window = self.enterContext(patch.object(app, "visual_window", return_value=(1, 2, (0, 0, 100, 100))))
         self.pg = self.ui.hands.return_value
         self.pg.position.return_value = (50, 50)
         self.ui._screenshot = Mock()
@@ -200,6 +201,45 @@ class VisionTests(unittest.TestCase):
         self.ui.hands.assert_not_called()
         self.ui._screenshot.assert_not_called()
         self.chat.assert_not_called()
+
+    def test_routine_steps_use_task_permission_only(self):
+        self.chat.side_effect = [self.response(self.click),
+                                 self.response({"action": "hotkey", "keys": ["ctrl", "f"]}),
+                                 self.response(dict(self.typing, text="苏州")), self.response({"action": "done"})]
+        self.assertIs(self.ui.brain_loop("在页面查找苏州"), Status.SUCCESS)
+        self.ui.ask_yesno.assert_called_once()
+        self.assertIn("识屏", self.ui.ask_yesno.call_args.args[0])
+        self.ui.set_clipboard.assert_called_once_with("苏州")
+        self.assertEqual(self.pg.click.call_count, 2)
+        self.ui._show_click_preview.assert_not_called()
+
+    def test_strict_mode_can_be_reenabled(self):
+        self.ui._popup_confirm = Mock()
+        self.ui._popup_confirm.get.return_value = True
+        self.ui.ask_yesno.side_effect = [True, False]
+        self.chat.return_value = self.response(self.click)
+        self.assertIs(self.ui.brain_loop("查找搜索框"), Status.CANCELLED)
+        self.pg.click.assert_not_called()
+
+    def test_window_moved_or_replaced_never_clicks_old_position(self):
+        initial = (1, 2, (0, 0, 100, 100))
+        for changed in (None, (1, 2, (1, 1, 101, 101)), (3, 4, (0, 0, 100, 100))):
+            with self.subTest(changed=changed):
+                self.window.side_effect = [initial, initial, changed]
+                self.chat.return_value = self.response(dict(self.click, action="double_click"))
+                self.assertIs(self.ui.brain_loop("浏览内容"), Status.FAILED)
+        self.pg.doubleClick.assert_not_called()
+
+    def test_model_cannot_launch_by_run_dialog(self):
+        for act in (dict(self.typing, text=r"X:\示例应用\douyin.exe"),
+                    {"action": "hotkey", "keys": ["win", "r"]}):
+            self.ui.ask_yesno.reset_mock()
+            self.chat.return_value = self.response(act)
+            self.assertIs(self.ui.brain_loop("浏览内容"), Status.FAILED)
+            self.ui.ask_yesno.assert_called_once()
+        self.pg.click.assert_not_called()
+        self.pg.hotkey.assert_not_called()
+        self.ui.set_clipboard.assert_not_called()
 
     def test_stop_during_network(self):
         def reply(*args, **kwargs):

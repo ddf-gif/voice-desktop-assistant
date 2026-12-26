@@ -102,4 +102,5 @@ class WindowTests(unittest.TestCase):
                 ui.toggle()
                 self.assertFalse(ui.expanded)
         finally:
+            root.update_idletasks()
             root.destroy()

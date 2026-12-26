@@ -10,6 +10,14 @@ else:
 
 _NON_PERSON_TARGETS = {"电脑", "手机", "桌面", "邮箱", "邮件", "微信", "抖音", "平板", "笔记本"}
 _NON_DM_MESSAGES = ("邮件", "邮箱", "文件", "图片", "照片", "红包", "位置", "短信")
+_CHAT_PREFIX = r"(?:(?:打开|开启|启动|在|用)?(?:微信|抖音)(?:客户端|电脑版|桌面版)?(?:里|上|中)?(?:的?私信)?[ ，,、]*)?"
+_MESSAGE_HEADER = r"给([^，,。]{1,30}?)(?:发送|发)(?:一条|条|一个|个)?(?:微信消息|微信|私信|消息)?"
+
+
+def _contact(name):
+    return re.sub(r"^(?:我的好友|我的朋友|好友)(?=.+)", "", name.strip()).strip()
+
+
 def parse_send(cmd):
     """「给X发个你好 / 给X发条私信说你好 / 在抖音给X发消息：你好」-> (name, msg) 或 None。
     防误判：「给电脑发个邮件」「给老板发个邮件」是邮件/设备，不是抖音私信，
@@ -18,13 +26,13 @@ def parse_send(cmd):
     if re.search(r"邮件|邮箱|短信", raw):
         return None
     cmd = re.sub(r"^在(抖音|微信)(里|上)?", "", raw)
-    m = re.search(r"给(.+?)(?:发送|发)(?:一条|条|个)?(?:微信消息|微信|私信|消息)?(?:说|：|:)?(.+)$", cmd)
+    m = re.search(_MESSAGE_HEADER + r"[ ，,：:]*(?:说[ ，,：:]*)?(.*)$", cmd, re.S)
     if not m:
         return None
-    name, msg = m.group(1).strip(), m.group(2).strip()
+    name, msg = _contact(m[1]), m[2].strip()
     if name in _NON_PERSON_TARGETS or msg.startswith(_NON_DM_MESSAGES):
         return None
-    if msg in ("消息", "私信", "一条消息", "一条私信"):
+    if not msg.strip("。！？!?，,：: ") or msg in ("消息", "私信", "一条消息", "一条私信"):
         return None
     return (name, msg) if name and msg else None
 
@@ -133,35 +141,66 @@ def normalize_command(cmd):
     cmd = re.sub(r"(吧|啊|呀|啦|呢|嘛)$", "", cmd).strip(" ，,。")
     return cmd
 
+_LAUNCH = r"(?:打开|开启|启动|运行|开一下)"
+_APP_NAME = r"[\w.+·()（） -]{1,60}?"
+_MENU = r"(?:直接)?(?:去|到|从|在|通过|用)?(?:Windows\s*)?(?:开始菜单|开始栏|菜单|任务栏|系统搜索)(?:里|中|上)?(?:面)?(?:去)?"
+_RETRY = r"(?:(?:请|你|帮我|给我|麻烦|现在|再次|再|重新|重|直接|尝试|试着)\s*){0,6}"
+
+
+def normalize_launch_request(command):
+    """将“已关闭，重新打开”和“去菜单搜”归为一次启动，保留真正的复合操作。"""
+    cmd = normalize_command(command)
+    if not cmd or len(cmd) > 180 or re.search(r"发消息|发私信|给.+发|不要|别打开|不想", cmd):
+        return cmd
+    closed = re.fullmatch(
+        r"(?=[^，,。；;]*(?:已|了|刚))我?(?:刚才|刚刚|刚)?我?(?:已经|已)?把?"
+        rf"(?:(?:关闭|关掉|退出|关)了?({_APP_NAME})|({_APP_NAME})(?:我)?(?:已经|已)?(?:关闭|关掉|退出|关))"
+        rf"了?[，,。；; ]*(?:然后|接着|之后)?{_RETRY}{_LAUNCH}(?:一下)?\s*({_APP_NAME})?", cmd)
+    if closed:
+        target = closed[3] or closed[1] or closed[2]
+        if target.strip() in ("它", "这个软件", "它了"):
+            target = closed[1] or closed[2]
+        return "打开" + target.strip()
+    menu = re.fullmatch(
+        rf"{_RETRY}{_MENU}\s*(?:搜索|搜|查找|找到)(?:一下)?\s*(?:并?打开)?\s*"
+        rf"({_APP_NAME})(?:[，, ]*(?:然后|并|再)?(?:打开|启动)(?:它)?)?", cmd, re.I)
+    if menu:
+        return "打开" + menu[1].strip()
+    flipped = re.fullmatch(rf"{_RETRY}把({_APP_NAME}){_RETRY}{_LAUNCH}(?:一下)?", cmd)
+    if flipped:
+        return "打开" + flipped[1].strip()
+    return re.sub(rf"^{_RETRY}(?:{_MENU})?{_LAUNCH}(?:一下)?\s*", "打开", cmd, count=1)
+
+
 _SPLIT_VERBS = "打开|开启|启动|运行|关闭|关掉|退出|删除|删掉|移除|新建|创建|建一个|给|做|写|换掉|插入|整理"
 def split_commands(cmd):
     """复合指令拆分：「打开微信，然后关闭QQ」-> 两条；消息里的逗号不拆。"""
     # 消息内容保留原文。先分离指令头，消息后的连接词不能再启动桌面动作。
     raw = (cmd or "").strip()
-    while raw.startswith(_CMD_PREFIXES):
+    while raw.startswith(_CMD_PREFIXES) and not re.match(r"给我[^，,。]{1,29}?发", raw):
         raw = next(raw[len(p):].lstrip(" ，,") for p in _CMD_PREFIXES if raw.startswith(p))
-    message = re.search(r"(?:(?:打开|开启|启动|在|用)?(?:微信|抖音)(?:里|上|中)?[，,、]?)?给[^，,。]{1,30}?发", raw)
+    message = re.search(_CHAT_PREFIX + _MESSAGE_HEADER, raw)
     if message:
         prefix = raw[:message.start()].rstrip(" ，,、")
         prefix = re.sub(r"(然后|接着|之后|同时|再|并且|并)$", "", prefix)
         if not prefix or prefix != raw[:message.start()].rstrip() or raw[message.start()-1] in "，,、":
             tail = raw[message.start():]
-            opened = re.fullmatch(r"(?:打开|开启|启动)(微信|抖音)", prefix.strip(" ，,、"))
+            opened = re.fullmatch(r"(?:打开|开启|启动)(微信|抖音)(?:客户端|电脑版|桌面版)?(?:的?私信)?", prefix.strip(" ，,、"))
             if opened and tail.startswith("给") and not re.match(r"给.+?发微信", tail):
                 return [opened[1] + tail]
             return (split_commands(prefix) if prefix else []) + [tail]
-    cmd = normalize_command(raw)
+    cmd = normalize_launch_request(raw)
     parts = re.split(r"(?:然后|接着|之后|同时|再(?=" + _SPLIT_VERBS + r")|，(?=" + _SPLIT_VERBS + r")|、(?=" + _SPLIT_VERBS + r")|并且(?=" + _SPLIT_VERBS + r")|并(?=" + _SPLIT_VERBS + r"))", cmd)
     return [normalize_command(x) for x in parts if x and x.strip(" ，,。")]
 
 def _clean_target(name):
     name = (name or "").strip(" 。，,、")
-    name = re.sub(r"^(桌面上的|桌面上|桌面|任务栏的|任务栏|我的|这个|那个)+", "", name)
+    name = re.sub(r"^(?:桌面上的|桌面上|桌面|任务栏的|任务栏|我的|这个|那个|电脑上的?|本机的?|系统里的?)+", "", name)
     name = re.sub(r"(软件|应用|图标|程序)$", "", name).strip(" 。，,")
     return name
 
 def parse_open_command(cmd):
-    m = re.search(r"^(?:打开|开启|启动|运行)(.+)$", normalize_command(cmd))
+    m = re.search(r"^打开(.+)$", normalize_launch_request(cmd))
     return _clean_target(m.group(1)) if m else None
 
 def parse_close_command(cmd):
@@ -334,7 +373,9 @@ def route(command):
     """先识别消息、文件和动作，PPT 关键词本身不触发创建。"""
     if sent := parse_channel_send(command):
         return Intent("send_message", sent)
-    cmd = normalize_command(command)
+    if re.fullmatch(_CHAT_PREFIX + _MESSAGE_HEADER + r"[ ，,：:。！？!?]*(?:说[ ，,：:。！？!?]*)?", command.strip()):
+        return Intent("incomplete_message")
+    cmd = normalize_launch_request(command)
     if parse_interrupt(cmd):
         return Intent("interrupt", (cmd,))
     if name := parse_open_file_command(cmd):
@@ -372,5 +413,13 @@ def route(command):
     if folder := parse_folder_command(cmd):
         return Intent("open_folder", (folder,))
     if opened := parse_open_command(cmd):
+        if re.fullmatch(r"抖音(?:客户端|电脑版|桌面版)?(?:的?私信|的?消息列表)", opened):
+            return Intent("open_app", ("抖音私信",))
+        if re.fullmatch(r"抖音(?:客户端|电脑版|桌面版|PC版)?(?:一下)?", opened, re.I):
+            return Intent("open_app", ("抖音",))
+        if opened in ("抖音网页版", "网页版抖音"):
+            return Intent("open_app", ("抖音网页版",))
         return Intent("open_app", (opened,))
+    if cmd == "打开" or re.search(r"重新打开|重新启动|菜单.{0,6}搜|打开.{0,8}抖音", cmd):
+        return Intent("incomplete_launch")
     return Intent("brain_loop", (cmd,))
